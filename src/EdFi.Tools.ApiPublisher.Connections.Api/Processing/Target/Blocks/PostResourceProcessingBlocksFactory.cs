@@ -671,8 +671,9 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 {
                     var responseMessageToken = JObject.Parse(await response.Content.ReadAsStringAsync(postItemMessage.CancellationToken), JsonHelpers.NoLineInfoLoadSettings);
 
-                    // If the failure message is related to a missing reference ("reference cannot be resolve")
-                    return responseMessageToken["message"]?.Value<string>();
+                    // ODS/API 5.x puts the error text in "message"; ODS/API 7.x problem details put it in "detail"
+                    return responseMessageToken["message"]?.Value<string>()
+                        ?? responseMessageToken["detail"]?.Value<string>();
                 }
                 catch (Exception)
                 {
@@ -683,20 +684,21 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
 
             async Task<(bool success, MissingDependencyDetails)> TryGetMissingDependencyDetailsAsync(HttpResponseMessage postItemResponse, PostItemMessage msg)
             {
-                // If response is a Bad Request (which is the API's error response for missing Staff/Student/Parent), check for need to explicitly fetch dependencies  
-                // NOTE: If support is expanded for other missing dependencies, the response code from the API (currently) will be a 409 Conflict status.  
-                if (postItemResponse.StatusCode == HttpStatusCode.BadRequest
-                    // If resource is a "primary relationship" configured in authorization failure handling  
+                // An unresolved reference to a missing Staff/Student/Contact is reported as a 400 Bad Request by ODS/API 5.x
+                // ("Student reference could not be resolved.") and as a 409 Conflict by ODS/API 7.x ("The referenced
+                // 'Student' item does not exist.", type urn:ed-fi:api:data-conflict:unresolved-reference; see EDFI-2957)
+                if ((postItemResponse.StatusCode == HttpStatusCode.BadRequest || postItemResponse.StatusCode == HttpStatusCode.Conflict)
+                    // If resource is a "primary relationship" configured in authorization failure handling
                     && missingDependencyByResourcePath.ContainsKey(msg.ResourceUrl))
                 {
                     string responseMessageText = await GetResponseMessageTextAsync(postItemResponse);
 
-                    if (responseMessageText?.Contains("reference could not be resolved.") == true)
+                    if (responseMessageText != null)
                     {
-                        // Infer reference name from message. This is a bit fragile, but no other choice here.  
+                        // Infer reference name from message. This is a bit fragile, but no other choice here.
                         var referenceNameMatch = Regex.Match(
                             responseMessageText,
-                            @"(?<ReferencedResourceName>\w+) reference could not be resolved.",
+                            @"(?<ReferencedResourceName>\w+) reference could not be resolved\.|The referenced '(?<ReferencedResourceName>\w+)' item does not exist\.",
                             RegexOptions.None,
                             TimeSpan.FromSeconds(1));
 

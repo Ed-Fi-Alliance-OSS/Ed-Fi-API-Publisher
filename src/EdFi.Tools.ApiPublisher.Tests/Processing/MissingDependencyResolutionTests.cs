@@ -151,6 +151,47 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
             }
         }
 
+        // ODS/API 5.x reports an unresolved reference as a 400 with a "message"; ODS/API 7.x as a 409 problem
+        // details document with a "detail" and the unresolved-reference type (EDFI-2957, body as captured from 7.3.2)
+        private const string Ods5UnresolvedStudentReference =
+            "{ \"message\": \"Validation of 'StudentSchoolAssociation' failed.\\r\\n\\tStudent reference could not be resolved.\\n\" }";
+
+        private const string Ods7UnresolvedStudentReference =
+            "{ \"detail\": \"The referenced 'Student' item does not exist.\", \"type\": \"urn:ed-fi:api:data-conflict:unresolved-reference\", \"title\": \"Unresolved Reference\", \"status\": 409, \"correlationId\": \"c0ffee\" }";
+
+        [TestCase(HttpStatusCode.BadRequest, Ods5UnresolvedStudentReference, TestName = "ODS/API 5.x unresolved reference (400) is resolved from the source")]
+        [TestCase(HttpStatusCode.Conflict, Ods7UnresolvedStudentReference, TestName = "ODS/API 7.x unresolved reference (409) is resolved from the source")]
+        public async Task Unresolved_reference_should_be_resolved_by_fetching_the_missing_item_from_the_source(
+            HttpStatusCode unresolvedReferenceStatus,
+            string unresolvedReferenceBody)
+        {
+            TestHelpers.InitializeLogging();
+
+            var fakeTargetRequestHandler = CreateTargetHandlerWithUnresolvedStudentReference(
+                studentPostStatus: HttpStatusCode.OK,
+                unresolvedReference: (unresolvedReferenceStatus, JObject.Parse(unresolvedReferenceBody)));
+
+            var sourceResourceItemProvider = CreateProviderReturningMissingStudent();
+
+            var errors = await ProcessAsync(
+                CreateStudentSchoolAssociationMessage(CancellationToken.None, hasAuthorizationRetryPipeline: false),
+                fakeTargetRequestHandler,
+                sourceResourceItemProvider,
+                authorizationRetryPipelineResourcePaths: new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+            A.CallTo(() => sourceResourceItemProvider.TryGetResourceItemAsync(MissingStudentHref, A<CancellationToken>.Ignored))
+                .MustHaveHappenedOnceExactly();
+
+            A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(Students), A<HttpRequestMessage>.Ignored))
+                .MustHaveHappenedOnceExactly();
+
+            // The original attempt, then the retry that succeeds once the student is on the target
+            A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(StudentSchoolAssociations), A<HttpRequestMessage>.Ignored))
+                .MustHaveHappenedTwiceExactly();
+
+            errors.ShouldBeEmpty();
+        }
+
         [Test]
         public async Task Deferral_warning_for_a_dependency_post_should_be_reported_once_per_dependency_resource()
         {
@@ -195,17 +236,18 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
 
         private static IFakeHttpRequestHandler CreateTargetHandlerWithUnresolvedStudentReference(
             HttpStatusCode studentPostStatus,
-            int unresolvedReferenceResponses = 1)
+            int unresolvedReferenceResponses = 1,
+            (HttpStatusCode Status, JObject Body)? unresolvedReference = null)
         {
             var fakeTargetRequestHandler = TestHelpers.GetFakeBaselineTargetApiRequestHandler();
 
             // The first POST(s) of the association report the unresolved student reference; subsequent POSTs (the
             // retries after the dependency has been posted) succeed
-            var unresolvedReference = (HttpStatusCode.BadRequest, JObject.Parse("{ \"message\": \"Validation of 'StudentSchoolAssociation' failed.\\r\\n\\tStudent reference could not be resolved.\\n\" }"));
+            var unresolvedReferenceResponse = unresolvedReference ?? (HttpStatusCode.BadRequest, JObject.Parse(Ods5UnresolvedStudentReference));
 
             fakeTargetRequestHandler.PostResource(
                 $"{EdFiApiConstants.DataManagementApiSegment}{StudentSchoolAssociations}",
-                Enumerable.Repeat(unresolvedReference, unresolvedReferenceResponses)
+                Enumerable.Repeat(unresolvedReferenceResponse, unresolvedReferenceResponses)
                     .Append((HttpStatusCode.OK, (JObject)null))
                     .ToArray());
 
