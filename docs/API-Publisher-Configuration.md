@@ -205,6 +205,8 @@ The default configuration targets Data Standard 5.x and later, where the parent 
 
 How the retry works: a `403 Forbidden` POST response for a configured resource is skipped without publishing an error, because the entire resource is re-published through a second, bounded streaming pass once all of its `updatePrerequisitePaths` resources have completed. Individual failed items are not queued or retried in place — the second pass covers them (which also means the resource's documents are fetched from the source and sent to the target twice). A request that is still `Forbidden` during the second pass is treated as a final error (or as a warning, when the target connection sets `treatForbiddenPostAsWarning`).
 
+Missing person on the target: when a POST of an `updatePrerequisitePaths` resource fails because the person it references does not exist on the target, Publisher gets that person from the source through the reference's link, posts it to the target, and then retries the original POST. This covers an incremental run whose change window holds the association but not the person. The target reports a missing person as a `400 Bad Request` with "Student reference could not be resolved." (ODS/API 5.x) or as a `409 Conflict` with "The referenced 'Student' item does not exist." (ODS/API 7.x). Only resources configured as a `path` (students, staffs and contacts by default) are fetched; any other missing reference, such as a school behind an `educationOrganizationReference`, is left to the normal retry. The source must support getting items by id, and a resource skipped with `--excludeOnly` is not fetched.
+
 The default configuration is as follows:
 ```json
 {  
