@@ -47,6 +47,7 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
         private const string StudentSchoolAssociations = "/ed-fi/studentSchoolAssociations";
         private const string Students = "/ed-fi/students";
         private const string MissingStudentHref = "/ed-fi/students/abc123";
+        private const string SchoolHref = "/ed-fi/schools/def456";
 
         [Test]
         public async Task Source_lookup_for_the_missing_dependency_should_observe_the_items_cancellation_token()
@@ -159,8 +160,13 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
         private const string Ods7UnresolvedStudentReference =
             "{ \"detail\": \"The referenced 'Student' item does not exist.\", \"type\": \"urn:ed-fi:api:data-conflict:unresolved-reference\", \"title\": \"Unresolved Reference\", \"status\": 409, \"correlationId\": \"c0ffee\" }";
 
+        // A gateway or a customized API may add a "message" of its own next to the problem details
+        private const string Ods7UnresolvedStudentReferenceWithMessage =
+            "{ \"message\": \"The request conflicts with the current state of the resource.\", \"detail\": \"The referenced 'Student' item does not exist.\", \"type\": \"urn:ed-fi:api:data-conflict:unresolved-reference\", \"status\": 409 }";
+
         [TestCase(HttpStatusCode.BadRequest, Ods5UnresolvedStudentReference, TestName = "ODS/API 5.x unresolved reference (400) is resolved from the source")]
         [TestCase(HttpStatusCode.Conflict, Ods7UnresolvedStudentReference, TestName = "ODS/API 7.x unresolved reference (409) is resolved from the source")]
+        [TestCase(HttpStatusCode.Conflict, Ods7UnresolvedStudentReferenceWithMessage, TestName = "Unresolved reference in 'detail' is found when 'message' is also present")]
         public async Task Unresolved_reference_should_be_resolved_by_fetching_the_missing_item_from_the_source(
             HttpStatusCode unresolvedReferenceStatus,
             string unresolvedReferenceBody)
@@ -189,7 +195,97 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
             A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(StudentSchoolAssociations), A<HttpRequestMessage>.Ignored))
                 .MustHaveHappenedTwiceExactly();
 
+            // The student is posted between the failed attempt and the retry
+            A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(StudentSchoolAssociations), A<HttpRequestMessage>.Ignored))
+                .MustHaveHappened()
+                .Then(A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(Students), A<HttpRequestMessage>.Ignored))
+                    .MustHaveHappened())
+                .Then(A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(StudentSchoolAssociations), A<HttpRequestMessage>.Ignored))
+                    .MustHaveHappened());
+
             errors.ShouldBeEmpty();
+        }
+
+        // ODS/API 7.x reports every missing reference as an unresolved reference, not only a missing person
+        private const string Ods7UnresolvedSchoolReference =
+            "{ \"detail\": \"The referenced 'School' item does not exist.\", \"type\": \"urn:ed-fi:api:data-conflict:unresolved-reference\", \"title\": \"Unresolved Reference\", \"status\": 409 }";
+
+        // ODS/API 7.x when it cannot map the failed constraint to a resource
+        private const string Ods7UnresolvedUnnamedReference =
+            "{ \"detail\": \"A referenced item does not exist.\", \"type\": \"urn:ed-fi:api:data-conflict:unresolved-reference\", \"title\": \"Unresolved Reference\", \"status\": 409 }";
+
+        private const string Ods7NonUniqueValues =
+            "{ \"detail\": \"The identifying value(s) of the item are the same as another item that already exists.\", \"type\": \"urn:ed-fi:api:conflict:non-unique-values\", \"title\": \"Non-Unique Values\", \"status\": 409 }";
+
+        [TestCase(Ods7UnresolvedSchoolReference, TestName = "A missing school is not fetched (only configured authorizationFailureHandling paths are)")]
+        [TestCase(Ods7UnresolvedUnnamedReference, TestName = "An unresolved reference that names no resource is not fetched")]
+        [TestCase(Ods7NonUniqueValues, TestName = "A 409 that is not an unresolved reference is not fetched")]
+        public async Task Conflict_should_not_fetch_from_the_source_unless_it_is_a_missing_configured_dependency(string conflictBody)
+        {
+            TestHelpers.InitializeLogging();
+
+            var fakeTargetRequestHandler = CreateTargetHandlerWithUnresolvedStudentReference(
+                studentPostStatus: HttpStatusCode.OK,
+                unresolvedReference: (HttpStatusCode.Conflict, JObject.Parse(conflictBody)));
+
+            var sourceResourceItemProvider = CreateProviderReturningMissingStudent();
+
+            // The fake's second POST of the association succeeds through the generic retry of 409 responses
+            var errors = await ProcessAsync(
+                CreateStudentSchoolAssociationMessage(CancellationToken.None, hasAuthorizationRetryPipeline: false),
+                fakeTargetRequestHandler,
+                sourceResourceItemProvider,
+                authorizationRetryPipelineResourcePaths: new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+            A.CallTo(() => sourceResourceItemProvider.TryGetResourceItemAsync(A<string>.Ignored, A<CancellationToken>.Ignored))
+                .MustNotHaveHappened();
+
+            A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(Students), A<HttpRequestMessage>.Ignored))
+                .MustNotHaveHappened();
+
+            A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith("/ed-fi/schools"), A<HttpRequestMessage>.Ignored))
+                .MustNotHaveHappened();
+
+            errors.ShouldBeEmpty();
+        }
+
+        [TestCase("students")]
+        [TestCase("ed-fi/Students")]
+        public async Task Missing_dependency_excluded_with_excludeOnly_should_not_be_fetched_from_the_source(string excludeOnly)
+        {
+            TestHelpers.InitializeLogging();
+
+            var fakeTargetRequestHandler = CreateTargetHandlerWithUnresolvedStudentReference(
+                studentPostStatus: HttpStatusCode.OK,
+                unresolvedReference: (HttpStatusCode.Conflict, JObject.Parse(Ods7UnresolvedStudentReference)));
+
+            var sourceResourceItemProvider = CreateProviderReturningMissingStudent();
+
+            IReadOnlyList<LogEvent> logEvents;
+
+            using (TestCorrelator.CreateContext())
+            {
+                await ProcessAsync(
+                    new[] { CreateStudentSchoolAssociationMessage(CancellationToken.None, hasAuthorizationRetryPipeline: false) },
+                    fakeTargetRequestHandler,
+                    sourceResourceItemProvider,
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                    excludeOnly);
+
+                logEvents = TestCorrelator.GetLogEventsFromCurrentContext().ToList();
+            }
+
+            A.CallTo(() => sourceResourceItemProvider.TryGetResourceItemAsync(A<string>.Ignored, A<CancellationToken>.Ignored))
+                .MustNotHaveHappened();
+
+            A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(Students), A<HttpRequestMessage>.Ignored))
+                .MustNotHaveHappened();
+
+            logEvents
+                .Where(e => e.Level == LogEventLevel.Warning)
+                .Select(e => e.RenderMessage())
+                .Where(m => m.Contains("excludeOnly"))
+                .ShouldHaveSingleItem();
         }
 
         [Test]
@@ -287,6 +383,15 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
                             ["href"] = MissingStudentHref,
                         },
                     },
+                    ["schoolReference"] = new JObject
+                    {
+                        ["schoolId"] = 255901,
+                        ["link"] = new JObject
+                        {
+                            ["rel"] = "School",
+                            ["href"] = SchoolHref,
+                        },
+                    },
                     ["entryDate"] = "2024-08-01",
                 },
                 HasAuthorizationRetryPipeline = hasAuthorizationRetryPipeline,
@@ -307,7 +412,8 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
             IReadOnlyCollection<PostItemMessage> messages,
             IFakeHttpRequestHandler fakeTargetRequestHandler,
             ISourceResourceItemProvider sourceResourceItemProvider,
-            IReadOnlySet<string> authorizationRetryPipelineResourcePaths)
+            IReadOnlySet<string> authorizationRetryPipelineResourcePaths,
+            string excludeOnly = null)
         {
             var targetApiConnectionDetails = TestHelpers.GetTargetApiConnectionDetails();
 
@@ -322,13 +428,16 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
                     ignoreSslErrors: true,
                     httpClientHandler: new HttpClientHandlerFakeBridge(fakeTargetRequestHandler));
 
+            var sourceConnectionDetails = TestHelpers.GetSourceApiConnectionDetails();
+            sourceConnectionDetails.ExcludeOnly = excludeOnly;
+
             var sourceCapabilities = A.Fake<ISourceCapabilities>();
             A.CallTo(() => sourceCapabilities.SupportsGetItemById).Returns(true);
 
             var factory = new PostResourceProcessingBlocksFactory(
                 A.Fake<INodeJSService>(),
                 new EdFiApiClientProvider(new Lazy<EdFiApiClient>(TargetApiClientFactory)),
-                TestHelpers.GetSourceApiConnectionDetails(),
+                sourceConnectionDetails,
                 sourceCapabilities,
                 sourceResourceItemProvider,
                 A.Fake<IRunSummaryCollector>(),

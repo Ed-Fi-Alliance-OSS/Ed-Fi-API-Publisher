@@ -48,6 +48,13 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
         // Dependency resources for which a deferred (Forbidden) dependency post has already been reported at Warning level
         private readonly ConcurrentDictionary<string, byte> _dependencyDeferralWarnedByResourceUrl = new();
 
+        // Missing-dependency recovery warnings already reported at Warning level (see LogRecoveryWarningOnce)
+        private readonly ConcurrentDictionary<string, byte> _recoveryWarningIssuedByKey = new();
+
+        // Resources the source connection excludes with "excludeOnly": a missing reference to one of them is not
+        // retrieved from the source and posted to the target
+        private readonly HashSet<string> _excludeOnlyResourcePaths;
+
         public PostResourceProcessingBlocksFactory(
             INodeJSService nodeJsService,
             ITargetEdFiApiClientProvider targetEdFiApiClientProvider,
@@ -67,6 +74,10 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
             _sourceCapabilities = sourceCapabilities;
             _sourceResourceItemProvider = sourceResourceItemProvider;
             _rateLimiter = rateLimiter;
+
+            _excludeOnlyResourcePaths = new HashSet<string>(
+                ResourcePathHelper.ParseResourcesCsvToResourcePathArray(sourceConnectionDetails?.ExcludeOnly),
+                StringComparer.OrdinalIgnoreCase);
 
             // Ensure that the API connections are configured correctly with regards to Profiles
             // If we have no Profile applied to the target... ensure that the source also has no profile specified (to prevent accidental data loss on POST)
@@ -303,7 +314,7 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                             (r.StatusCode == HttpStatusCode.Conflict
                                 && !postItemMessage.ResourceUrl.EndsWith("Descriptors", StringComparison.OrdinalIgnoreCase))
                             || r.StatusCode.IsPotentiallyTransientFailure()
-                            || IsBadRequestForUnresolvedReferenceOfPrimaryRelationship(r, postItemMessage)
+                            || IsUnresolvedReferenceOfPrimaryRelationship(r, postItemMessage)
                             || (!r.IsSuccessStatusCode
                                 && javaScriptModuleFactory != null
                                 && MayHaveRemediation(postItemMessage.ResourceUrl, r.StatusCode)))
@@ -625,39 +636,27 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 postItemMessage.Item = null;
             }
 
-            string GetResponseMessageText(HttpResponseMessage response)
+            string ReadResponseContent(HttpResponseMessage response)
             {
                 try
                 {
-                    string content = response.Content.ReadAsStringAsync(postItemMessage.CancellationToken).ConfigureAwait(false).GetAwaiter().GetResult();
-                    var responseMessageToken = JObject.Parse(content, JsonHelpers.NoLineInfoLoadSettings);
-
-                    // If the failure message is related to a missing reference ("reference cannot be resolve")
-                    return responseMessageToken["message"]?.Value<string>();
+                    return response.Content.ReadAsStringAsync(postItemMessage.CancellationToken).ConfigureAwait(false).GetAwaiter().GetResult();
                 }
                 catch (Exception)
                 {
-                    // Unable to parse response, unable to automatically recover
+                    // Unable to read response, unable to automatically recover
                     return null;
                 }
             }
 
-            bool IsBadRequestForUnresolvedReferenceOfPrimaryRelationship(HttpResponseMessage postItemResponse, PostItemMessage msg)
+            bool IsUnresolvedReferenceOfPrimaryRelationship(HttpResponseMessage postItemResponse, PostItemMessage msg)
             {
-                // If response is a Bad Request, check for need to explicitly fetch dependencies  
-                if (postItemResponse.StatusCode == HttpStatusCode.BadRequest
-                    // If resource is a "primary relationship" configured in authorization failure handling  
-                    && missingDependencyByResourcePath.ContainsKey(msg.ResourceUrl))
-                {
-                    string responseMessageText = GetResponseMessageText(postItemResponse);
-
-                    if (responseMessageText?.Contains("reference could not be resolved.") == true)
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
+                // Same detection as TryGetMissingDependencyDetailsAsync (both API formats), so retrying after the
+                // missing item has been posted does not depend on the generic retry of 409 responses
+                return IsUnresolvedReferenceStatus(postItemResponse.StatusCode)
+                    // If resource is a "primary relationship" configured in authorization failure handling
+                    && missingDependencyByResourcePath.ContainsKey(msg.ResourceUrl)
+                    && ParseUnresolvedReference(ReadResponseContent(postItemResponse)).ReferencedResourceName != null;
             }
 
             bool MayHaveRemediation(string resourceUrl, HttpStatusCode statusCode)
@@ -665,88 +664,185 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 return !knownUnremediatedRequests.ContainsKey((resourceUrl, statusCode));
             }
 
-            async Task<string> GetResponseMessageTextAsync(HttpResponseMessage response)
+            async Task<(bool success, MissingDependencyDetails)> TryGetMissingDependencyDetailsAsync(HttpResponseMessage postItemResponse, PostItemMessage msg)
             {
+                if (!IsUnresolvedReferenceStatus(postItemResponse.StatusCode)
+                    // If resource is a "primary relationship" configured in authorization failure handling
+                    || !missingDependencyByResourcePath.ContainsKey(msg.ResourceUrl))
+                {
+                    return (false, null);
+                }
+
+                string responseContent;
+
                 try
                 {
-                    var responseMessageToken = JObject.Parse(await response.Content.ReadAsStringAsync(postItemMessage.CancellationToken), JsonHelpers.NoLineInfoLoadSettings);
-
-                    // ODS/API 5.x puts the error text in "message"; ODS/API 7.x problem details put it in "detail"
-                    return responseMessageToken["message"]?.Value<string>()
-                        ?? responseMessageToken["detail"]?.Value<string>();
+                    responseContent = await postItemResponse.Content.ReadAsStringAsync(postItemMessage.CancellationToken);
                 }
                 catch (Exception)
                 {
-                    // Unable to parse response, unable to automatically recover
-                    return null;
+                    // Unable to read response, unable to automatically recover
+                    return (false, null);
+                }
+
+                var (isUnresolvedReference, referencedResourceName) = ParseUnresolvedReference(responseContent);
+
+                if (!isUnresolvedReference)
+                {
+                    return (false, null);
+                }
+
+                if (referencedResourceName == null)
+                {
+                    // ODS/API 7.x answers "A referenced item does not exist." when it cannot map the failed
+                    // constraint to a resource
+                    LogRecoveryWarningOnce(
+                        $"unnamed:{msg.ResourceUrl}",
+                        "{ResourceUrl}: The target reported an unresolved reference without naming the referenced resource, so the missing item cannot be retrieved from the source.",
+                        msg.ResourceUrl);
+
+                    return (false, null);
+                }
+
+                // The reference property is inferred from the resource name in the message. This is a bit fragile,
+                // but there is no other choice here. ODS/API 7.x on SQL Server names the referenced table and on
+                // PostgreSQL the referenced entity; both give "Student", "Staff", "Contact" or "Parent" for the
+                // person resources, which are the only ones the check below lets through.
+                string referenceName = referencedResourceName.ToCamelCase() + "Reference";
+
+                // Get the missing reference's source URL
+                string dependencyItemUrl = msg.Item.SelectToken($"{referenceName}.link.href")?.Value<string>();
+
+                if (dependencyItemUrl == null)
+                {
+                    _logger.Warning("{ResourceUrl}: Unable to extract href to '{ReferenceName}' from JSON body for obtaining missing dependency.",
+                        msg.ResourceUrl, referenceName);
+
+                    return (false, null);
+                }
+
+                // URL is expected to end with "/{schema}/{resource}/{id}"
+                var parts = dependencyItemUrl.Split('/');
+
+                if (parts.Length < 3)
+                {
+                    _logger.Warning("{ResourceUrl}: Unable to identify missing dependency resource URL from the supplied dependency item URL '{DependencyItemUrl}'.",
+                        msg.ResourceUrl, dependencyItemUrl);
+
+                    return (false, null);
+                }
+
+                string dependencyResourceUrl = $"/{parts[^3]}/{parts[^2]}";
+
+                // Only the resources configured as a "path" in authorization failure handling (students, staffs and
+                // contacts by default) are fetched. ODS/API 7.x reports any missing reference this way, for example
+                // a school behind an educationOrganizationReference ("The referenced 'EducationOrganization' item
+                // does not exist."), and those are left to the normal retry.
+                if (!missingDependencyByResourcePath.Values.Contains(dependencyResourceUrl, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (_logger.IsEnabled(LogEventLevel.Debug))
+                    {
+                        _logger.Debug("{ResourceUrl}: Missing '{ReferencedResourceName}' reference was not retrieved from the source because '{DependencyResourceUrl}' is not configured in 'authorizationFailureHandling'.",
+                            msg.ResourceUrl, referencedResourceName, dependencyResourceUrl);
+                    }
+
+                    return (false, null);
+                }
+
+                // The operator chose not to publish this resource
+                if (_excludeOnlyResourcePaths.Contains(dependencyResourceUrl))
+                {
+                    LogRecoveryWarningOnce(
+                        $"excluded:{dependencyResourceUrl}",
+                        "{ResourceUrl}: Missing '{ReferencedResourceName}' reference was not retrieved from the source because '{DependencyResourceUrl}' is excluded with 'excludeOnly'.",
+                        msg.ResourceUrl,
+                        referencedResourceName,
+                        dependencyResourceUrl);
+
+                    return (false, null);
+                }
+
+                return (true, new MissingDependencyDetails()
+                {
+                    DependentResourceUrl = msg.ResourceUrl,
+                    DependencyResourceUrl = dependencyResourceUrl,
+                    ReferenceName = referenceName,
+                    ReferencedResourceName = referencedResourceName,
+                    SourceDependencyItemUrl = dependencyItemUrl,
+                });
+            }
+        }
+
+        // ODS/API 7.x problem details type for a reference to an item that does not exist on the target
+        private const string UnresolvedReferenceProblemType = "urn:ed-fi:api:data-conflict:unresolved-reference";
+
+        // ODS/API 5.x: 400 with a "message" containing "Student reference could not be resolved."
+        // ODS/API 7.x: 409 with a "detail" of "The referenced 'Student' item does not exist." (see EDFI-2957)
+        private static readonly Regex UnresolvedReferenceRegex = new(
+            @"(?<ReferencedResourceName>\w+) reference could not be resolved\."
+                + @"|The referenced '(?<ReferencedResourceName>\w+)' item does not exist\.",
+            RegexOptions.CultureInvariant,
+            TimeSpan.FromSeconds(1));
+
+        private static bool IsUnresolvedReferenceStatus(HttpStatusCode statusCode)
+            => statusCode == HttpStatusCode.BadRequest || statusCode == HttpStatusCode.Conflict;
+
+        /// <summary>
+        /// Reads an unresolved-reference failure from a target response body, in either the ODS/API 5.x or 7.x
+        /// format. Both "message" and "detail" are checked, so a body that carries both still matches.
+        /// </summary>
+        /// <returns>
+        /// Whether the body reports an unresolved reference, and the referenced resource name, which is null when
+        /// the target does not name it.
+        /// </returns>
+        private static (bool IsUnresolvedReference, string ReferencedResourceName) ParseUnresolvedReference(string responseContent)
+        {
+            if (string.IsNullOrWhiteSpace(responseContent))
+            {
+                return (false, null);
+            }
+
+            JObject body;
+
+            try
+            {
+                body = JObject.Parse(responseContent, JsonHelpers.NoLineInfoLoadSettings);
+            }
+            catch (Newtonsoft.Json.JsonException)
+            {
+                // Unable to parse response, unable to automatically recover
+                return (false, null);
+            }
+
+            foreach (string propertyName in new[] { "message", "detail" })
+            {
+                if (body[propertyName] is JValue { Type: JTokenType.String } text)
+                {
+                    var match = UnresolvedReferenceRegex.Match(text.Value<string>());
+
+                    if (match.Success)
+                    {
+                        return (true, match.Groups["ReferencedResourceName"].Value);
+                    }
                 }
             }
 
-            async Task<(bool success, MissingDependencyDetails)> TryGetMissingDependencyDetailsAsync(HttpResponseMessage postItemResponse, PostItemMessage msg)
+            bool hasUnresolvedReferenceType = body["type"] is JValue { Type: JTokenType.String } type
+                && string.Equals(type.Value<string>(), UnresolvedReferenceProblemType, StringComparison.Ordinal);
+
+            return (hasUnresolvedReferenceType, null);
+        }
+
+        private void LogRecoveryWarningOnce(string key, string messageTemplate, params object[] propertyValues)
+        {
+            // Each POST attempt of each item gets here, so only the first occurrence is a Warning
+            if (_recoveryWarningIssuedByKey.TryAdd(key, 0))
             {
-                // An unresolved reference to a missing Staff/Student/Contact is reported as a 400 Bad Request by ODS/API 5.x
-                // ("Student reference could not be resolved.") and as a 409 Conflict by ODS/API 7.x ("The referenced
-                // 'Student' item does not exist.", type urn:ed-fi:api:data-conflict:unresolved-reference; see EDFI-2957)
-                if ((postItemResponse.StatusCode == HttpStatusCode.BadRequest || postItemResponse.StatusCode == HttpStatusCode.Conflict)
-                    // If resource is a "primary relationship" configured in authorization failure handling
-                    && missingDependencyByResourcePath.ContainsKey(msg.ResourceUrl))
-                {
-                    string responseMessageText = await GetResponseMessageTextAsync(postItemResponse);
-
-                    if (responseMessageText != null)
-                    {
-                        // Infer reference name from message. This is a bit fragile, but no other choice here.
-                        var referenceNameMatch = Regex.Match(
-                            responseMessageText,
-                            @"(?<ReferencedResourceName>\w+) reference could not be resolved\.|The referenced '(?<ReferencedResourceName>\w+)' item does not exist\.",
-                            RegexOptions.None,
-                            TimeSpan.FromSeconds(1));
-
-                        if (referenceNameMatch.Success)
-                        {
-                            string referencedResourceName = referenceNameMatch.Groups["ReferencedResourceName"].Value;
-                            string referenceName = referencedResourceName.ToCamelCase() + "Reference";
-
-                            // Get the missing reference's source URL  
-                            string dependencyItemUrl = msg.Item.SelectToken($"{referenceName}.link.href")?.Value<string>();
-
-                            if (dependencyItemUrl == null)
-                            {
-                                _logger.Warning("{ResourceUrl}: Unable to extract href to '{ReferenceName}' from JSON body for obtaining missing dependency.",
-                                    msg.ResourceUrl, referenceName);
-                                return (false, null);
-                            }
-
-                            // URL is expected to be of the format of   
-                            var parts = dependencyItemUrl.Split('/');
-
-                            if (parts.Length < 3)
-                            {
-                                _logger.Warning("{ResourceUrl}: Unable to identify missing dependency resource URL from the supplied dependency item URL '{DependencyItemUrl}'.",
-                                    msg.ResourceUrl, dependencyItemUrl);
-                            }
-
-                            try
-                            {
-                                return (true, new MissingDependencyDetails()
-                                {
-                                    DependentResourceUrl = msg.ResourceUrl,
-                                    DependencyResourceUrl = $"/{parts[^3]}/{parts[^2]}",
-                                    ReferenceName = referenceName,
-                                    ReferencedResourceName = referencedResourceName,
-                                    SourceDependencyItemUrl = dependencyItemUrl,
-                                });
-                            }
-                            catch (Exception ex)
-                            {
-                                _logger.Warning(ex, "{ResourceUrl}: Unable to identify missing dependency resource URL from the supplied dependency item URL '{DependencyItemUrl}'.",
-                                    msg.ResourceUrl, dependencyItemUrl);
-                            }
-                        }
-                    }
-                }
-
-                return (false, null);
+                _logger.Warning(messageTemplate, propertyValues);
+            }
+            else if (_logger.IsEnabled(LogEventLevel.Debug))
+            {
+                _logger.Debug(messageTemplate, propertyValues);
             }
         }
 

@@ -65,6 +65,10 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
                     .ResourceCount(responseTotalCountHeader: 1)
                     .GetResourceData($"{EdFiApiConstants.DataManagementApiSegment}{TestResourcePath}", suppliedSourceResources);
 
+                // The reference points at a student: only resources configured as a path in authorizationFailureHandling
+                // (students, staffs and parents in the test configuration) are fetched from the source
+                suppliedSourceResources.Single().SomeReference.Link.Href = $"/ed-fi/students/{Guid.NewGuid():n}";
+
                 // Get the path of the missing item from the 'link' in the reference object
                 _suppliedSourceLinkHref = suppliedSourceResources.Single().SomeReference.Link.Href;
 
@@ -157,7 +161,7 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
             {
                 A.CallTo(
                         () => _fakeTargetRequestHandler.Post(
-                            $"{MockRequests.TargetApiBaseUrl}{MockRequests.DataManagementPath}/ed-fi/somethings",  // This resource path is derived from the authorizationFailureHandling
+                            $"{MockRequests.TargetApiBaseUrl}{MockRequests.DataManagementPath}/ed-fi/students",  // This resource path is derived from the reference's link
                             A<HttpRequestMessage>.That.Matches(HasSuppliedStudentInPostRequestBody, "has supplied source item in POST request body")))
                     .MustHaveHappened();
             }
