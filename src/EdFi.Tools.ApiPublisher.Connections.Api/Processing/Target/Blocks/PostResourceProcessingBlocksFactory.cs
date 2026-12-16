@@ -651,8 +651,10 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
 
             bool IsUnresolvedReferenceOfPrimaryRelationship(HttpResponseMessage postItemResponse, PostItemMessage msg)
             {
-                // Same detection as TryGetMissingDependencyDetailsAsync (both API formats), so retrying after the
-                // missing item has been posted does not depend on the generic retry of 409 responses
+                // Recognizes an unresolved reference with the same parser as TryGetMissingDependencyDetailsAsync, so
+                // retrying after the missing item has been posted does not depend on the generic retry of 409
+                // responses. It does not repeat the fetch checks (link, configured path, excludeOnly): an
+                // unresolved reference that is not fetched is retried as before.
                 return IsUnresolvedReferenceStatus(postItemResponse.StatusCode)
                     // If resource is a "primary relationship" configured in authorization failure handling
                     && missingDependencyByResourcePath.ContainsKey(msg.ResourceUrl)
@@ -694,20 +696,21 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
 
                 if (referencedResourceName == null)
                 {
-                    // ODS/API 7.x answers "A referenced item does not exist." when it cannot map the failed
+                    // ODS/API 7.2+ answers "A referenced item does not exist." when it cannot map the failed
                     // constraint to a resource
                     LogRecoveryWarningOnce(
                         $"unnamed:{msg.ResourceUrl}",
-                        "{ResourceUrl}: The target reported an unresolved reference without naming the referenced resource, so the missing item cannot be retrieved from the source.",
+                        "{ResourceUrl}: The target reported an unresolved reference without naming the referenced resource, so the missing item cannot be retrieved from the source. (Reported once per resource.)",
                         msg.ResourceUrl);
 
                     return (false, null);
                 }
 
                 // The reference property is inferred from the resource name in the message. This is a bit fragile,
-                // but there is no other choice here. ODS/API 7.x on SQL Server names the referenced table and on
+                // but there is no other choice here. ODS/API 7.2+ on SQL Server names the referenced table and on
                 // PostgreSQL the referenced entity; both give "Student", "Staff", "Contact" or "Parent" for the
-                // person resources, which are the only ones the check below lets through.
+                // person resources, which are the only ones the check below lets through with the default
+                // configuration.
                 string referenceName = referencedResourceName.ToCamelCase() + "Reference";
 
                 // Get the missing reference's source URL
@@ -715,8 +718,11 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
 
                 if (dependencyItemUrl == null)
                 {
-                    _logger.Warning("{ResourceUrl}: Unable to extract href to '{ReferenceName}' from JSON body for obtaining missing dependency.",
-                        msg.ResourceUrl, referenceName);
+                    LogRecoveryWarningOnce(
+                        $"href:{msg.ResourceUrl}:{referenceName}",
+                        "{ResourceUrl}: Unable to extract href to '{ReferenceName}' from JSON body for obtaining missing dependency. The source must include links in its responses (FeatureManagement:ResourceLinks in ODS/API). (Reported once per resource.)",
+                        msg.ResourceUrl,
+                        referenceName);
 
                     return (false, null);
                 }
@@ -735,7 +741,7 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 string dependencyResourceUrl = $"/{parts[^3]}/{parts[^2]}";
 
                 // Only the resources configured as a "path" in authorization failure handling (students, staffs and
-                // contacts by default) are fetched. ODS/API 7.x reports any missing reference this way, for example
+                // contacts by default) are fetched. ODS/API 7.2+ reports any missing reference this way, for example
                 // a school behind an educationOrganizationReference ("The referenced 'EducationOrganization' item
                 // does not exist."), and those are left to the normal retry.
                 if (!missingDependencyByResourcePath.Values.Contains(dependencyResourceUrl, StringComparer.OrdinalIgnoreCase))
@@ -754,7 +760,7 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 {
                     LogRecoveryWarningOnce(
                         $"excluded:{dependencyResourceUrl}",
-                        "{ResourceUrl}: Missing '{ReferencedResourceName}' reference was not retrieved from the source because '{DependencyResourceUrl}' is excluded with 'excludeOnly'.",
+                        "{ResourceUrl}: Missing '{ReferencedResourceName}' reference was not retrieved from the source because '{DependencyResourceUrl}' is excluded with 'excludeOnly'. (Reported once per resource.)",
                         msg.ResourceUrl,
                         referencedResourceName,
                         dependencyResourceUrl);
@@ -773,14 +779,19 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
             }
         }
 
-        // ODS/API 7.x problem details type for a reference to an item that does not exist on the target
+        // ODS/API 7.2+ problem details type for a reference to an item that does not exist on the target
         private const string UnresolvedReferenceProblemType = "urn:ed-fi:api:data-conflict:unresolved-reference";
 
-        // ODS/API 5.x: 400 with a "message" containing "Student reference could not be resolved."
-        // ODS/API 7.x: 409 with a "detail" of "The referenced 'Student' item does not exist." (see EDFI-2957)
+        // ODS/API 5.x to 7.0: 400 with a "message" containing "Student reference could not be resolved."
+        // ODS/API 6.x to 7.1: 409 with a "message" of "Access to the resource item could not be authorized because
+        // the 'Student' was not found." (relationship-based authorization in 6.x and 7.0, validation in 7.1)
+        // ODS/API 7.2 and later: 409 with a "detail" of "The referenced 'Student' item does not exist."
+        // (see EDFI-2957)
+        // Names are bounded so that an unexpected body with a very long word cannot run up to the timeout.
         private static readonly Regex UnresolvedReferenceRegex = new(
-            @"(?<ReferencedResourceName>\w+) reference could not be resolved\."
-                + @"|The referenced '(?<ReferencedResourceName>\w+)' item does not exist\.",
+            @"\b(?<ReferencedResourceName>\w{1,128}) reference could not be resolved\."
+                + @"|because the '(?<ReferencedResourceName>\w{1,128})' was not found\."
+                + @"|The referenced '(?<ReferencedResourceName>\w{1,128})' item does not exist\.",
             RegexOptions.CultureInvariant,
             TimeSpan.FromSeconds(1));
 
@@ -788,8 +799,8 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
             => statusCode == HttpStatusCode.BadRequest || statusCode == HttpStatusCode.Conflict;
 
         /// <summary>
-        /// Reads an unresolved-reference failure from a target response body, in either the ODS/API 5.x or 7.x
-        /// format. Both "message" and "detail" are checked, so a body that carries both still matches.
+        /// Reads an unresolved-reference failure from a target response body, in any of the formats above. Both
+        /// "message" and "detail" are checked, so a body that carries both still matches.
         /// </summary>
         /// <returns>
         /// Whether the body reports an unresolved reference, and the referenced resource name, which is null when
@@ -818,7 +829,17 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
             {
                 if (body[propertyName] is JValue { Type: JTokenType.String } text)
                 {
-                    var match = UnresolvedReferenceRegex.Match(text.Value<string>());
+                    Match match;
+
+                    try
+                    {
+                        match = UnresolvedReferenceRegex.Match(text.Value<string>());
+                    }
+                    catch (RegexMatchTimeoutException)
+                    {
+                        // Not a response the target is known to send; treat it as no match
+                        continue;
+                    }
 
                     if (match.Success)
                     {
