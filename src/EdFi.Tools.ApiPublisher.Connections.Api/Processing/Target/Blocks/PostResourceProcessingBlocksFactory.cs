@@ -400,6 +400,9 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 {
                     attempts++;
 
+                    // Only the response of the last attempt is reported, so only its recovery failure is
+                    recoveryFailure = null;
+
                     if (_logger.IsEnabled(LogEventLevel.Debug))
                     {
                         if (attempts > 1)
