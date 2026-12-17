@@ -43,6 +43,16 @@
             "updatePrerequisitePaths": ["/ed-fi/studentContactAssociations"]
         }
     ],
+    "missingReferenceRecovery": [
+        {
+            "path": "/ed-fi/studentSectionAssociations",
+            "dependencyPaths": ["/ed-fi/students"]
+        },
+        {
+            "path": "/ed-fi/staffSectionAssociations",
+            "dependencyPaths": ["/ed-fi/staffs"]
+        }
+    ],
     "resourcesWithUpdatableKeys": [
         "/ed-fi/classPeriods",
         "/ed-fi/grades",
