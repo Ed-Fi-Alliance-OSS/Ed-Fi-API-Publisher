@@ -231,3 +231,34 @@ The default configuration is as follows:
   ]
 }
 ```
+
+### Missing person on the target
+
+When a POST of an `updatePrerequisitePaths` resource fails because the person it references does not exist on the
+target, Publisher gets that person from the source through the reference's link, posts it to the target, and then
+retries the original POST. This covers an incremental run whose change window holds the association but not the
+person.
+
+The target reports a missing person in one of these forms:
+
+- ODS/API 5.x to 7.0: `400 Bad Request` with "Student reference could not be resolved."
+- ODS/API 6.x to 7.1: `409 Conflict` with "Access to the resource item could not be authorized because the 'Student'
+  was not found."
+- ODS/API 7.2 and later: `409 Conflict` with "The referenced 'Student' item does not exist."
+
+Scope:
+
+- Only resources configured as a `path` (students, staffs and contacts by default) are fetched. Any other missing
+  reference, such as a school behind an `educationOrganizationReference`, is left to the normal retry.
+- A resource skipped with `--excludeOnly` is not fetched.
+- With `--includeOnly`, the person is fetched even when its resource is not in the list: only the person the
+  association references is published, so the association can be posted. (`--include` already publishes the person
+  resources as dependencies.)
+
+Requirements:
+
+- The source must include links in its responses (`FeatureManagement:ResourceLinks` enabled in ODS/API).
+- The source key must be able to get the person by id.
+
+Not covered: targets other than ODS/API, such as the Ed-Fi Data Management Service, and section associations, which
+are not `updatePrerequisitePaths` resources.
