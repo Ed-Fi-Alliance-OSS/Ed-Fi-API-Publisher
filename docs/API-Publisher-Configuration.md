@@ -259,7 +259,8 @@ Behavior:
 
 - The person is read through the source Profile (`sourceProfileName`), like every other source read.
 - A person that is published this way is logged at Information level, with the association that needed it, and is
-  counted in the run summary as attempted and published for its own resource.
+  counted in the run summary for its own resource. When that resource has an authorization retry pass (students,
+  staffs and contacts by default), its row reports that pass, which does not include the recovered person.
 - If the source does not return the person, or the target rejects it, Publisher does not try again in the same run,
   for that association or any other that references the same person. The association fails once, and its error says
   why the person could not be recovered.
