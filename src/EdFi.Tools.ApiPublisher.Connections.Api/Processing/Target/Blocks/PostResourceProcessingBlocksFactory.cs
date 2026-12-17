@@ -709,8 +709,14 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 };
 
                 // The retrieved item is a document of the dependency resource that this run read and handed to the
-                // target, so it is counted like one: attempted here, then published, skipped or failed below
-                _runSummaryCollector.AddAttemptedItems(details.DependencyResourceUrl, 1);
+                // target, so it is counted like one: attempted here, then published, skipped or failed below.
+                // Not when the dependency resource has an authorization retry pass: its row then reports that pass,
+                // which does not include this item, and an attempt counted here would show as a document the run
+                // never resolved (and fail the run). Attempts are only counted on the first pass.
+                if (!postDependencyItemMessage.HasAuthorizationRetryPipeline && !postDependencyItemMessage.IsAuthorizationRetryPass)
+                {
+                    _runSummaryCollector.AddAttemptedItems(details.DependencyResourceUrl, 1);
+                }
 
                 var dependencyErrors = (await HandlePostItemMessage(
                     ignoredResourceByUrl,

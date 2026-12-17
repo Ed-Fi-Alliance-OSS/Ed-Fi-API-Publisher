@@ -455,6 +455,34 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
         }
 
         [Test]
+        public async Task Recovered_item_of_a_resource_with_an_authorization_retry_pass_should_not_be_counted_as_attempted()
+        {
+            TestHelpers.InitializeLogging();
+
+            var fakeTargetRequestHandler = CreateTargetHandlerWithUnresolvedStudentReference(
+                studentPostStatus: HttpStatusCode.OK,
+                unresolvedReference: (HttpStatusCode.Conflict, JObject.Parse(Ods7UnresolvedStudentReference)));
+
+            var runSummaryCollector = A.Fake<IRunSummaryCollector>();
+
+            // Students has a "#Retry" pass, whose outcome its summary row reports; that pass does not include the
+            // recovered student, so an attempt counted for it would show as a document the run never resolved
+            var errors = await ProcessAsync(
+                new[] { CreateStudentSchoolAssociationMessage(CancellationToken.None, hasAuthorizationRetryPipeline: false) },
+                fakeTargetRequestHandler,
+                CreateProviderReturningMissingStudent(),
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Students },
+                runSummaryCollector: runSummaryCollector);
+
+            errors.ShouldBeEmpty();
+
+            A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(Students), A<HttpRequestMessage>.Ignored))
+                .MustHaveHappenedOnceExactly();
+
+            A.CallTo(() => runSummaryCollector.AddAttemptedItems(A<string>.Ignored, A<long>.Ignored)).MustNotHaveHappened();
+        }
+
+        [Test]
         public async Task Missing_item_the_source_does_not_return_should_be_requested_once_per_run()
         {
             TestHelpers.InitializeLogging();
