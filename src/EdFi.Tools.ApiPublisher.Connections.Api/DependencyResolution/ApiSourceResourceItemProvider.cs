@@ -4,6 +4,7 @@
 // See the LICENSE and NOTICES files in the project root for more information.
 
 using EdFi.Tools.ApiPublisher.Connections.Api.ApiClientManagement;
+using EdFi.Tools.ApiPublisher.Connections.Api.Helpers;
 using EdFi.Tools.ApiPublisher.Core.Configuration;
 using EdFi.Tools.ApiPublisher.Core.Extensions;
 using Polly;
@@ -34,6 +35,10 @@ public class ApiSourceResourceItemProvider : ISourceResourceItemProvider
     public async Task<(bool success, string itemJson)> TryGetResourceItemAsync(string resourceItemUrl, CancellationToken cancellationToken = default)
     {
         var sourceEdFiApiClient = _sourceEdFiApiClientProvider.GetApiClient();
+
+        // The collection the item belongs to (e.g. "/ed-fi/students"), which names the Profile content type
+        int lastSeparator = resourceItemUrl.LastIndexOf('/');
+        string resourceUrl = lastSeparator > 0 ? resourceItemUrl[..lastSeparator] : resourceItemUrl;
 
         //----------------------------------------------------------------------------------------------
         // Reference resolution
@@ -68,7 +73,11 @@ public class ApiSourceResourceItemProvider : ISourceResourceItemProvider
                                 resourceItemUrl, getByIdAttempts);
                         }
 
-                        return sourceEdFiApiClient.HttpClient.GetAsync(
+                        // Read through the source Profile, like every other source read, so that the item
+                        // carries only what "sourceProfileName" lets through (see APIPUB-174)
+                        return RequestHelpers.SendGetRequestAsync(
+                            sourceEdFiApiClient,
+                            resourceUrl,
                             $"{sourceEdFiApiClient.DataManagementApiSegment}{resourceItemUrl}",
                             ct);
                     },

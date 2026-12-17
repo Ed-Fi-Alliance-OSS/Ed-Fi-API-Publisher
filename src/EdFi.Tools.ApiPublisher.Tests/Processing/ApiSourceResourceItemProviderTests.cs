@@ -11,6 +11,7 @@ using NUnit.Framework;
 using Shouldly;
 using System;
 using System.Diagnostics;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -110,6 +111,66 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
 
             success.ShouldBeTrue();
             itemJson.ShouldBe(ItemJson);
+        }
+    
+
+        [TestCase("SomeProfile", "application/vnd.ed-fi.student.someprofile.readable+json")]
+        [TestCase(null, null)]
+        public async Task Should_read_the_item_through_the_source_profile_when_one_is_configured(
+            string profileName,
+            string expectedAcceptType)
+        {
+            TestHelpers.InitializeLogging();
+
+            var fakeSourceRequestHandler = TestHelpers.GetFakeBaselineSourceApiRequestHandler();
+
+            HttpRequestMessage capturedRequest = null;
+
+            A.CallTo(() => fakeSourceRequestHandler.Get(A<string>.That.EndsWith(MissingItemUrl), A<HttpRequestMessage>.Ignored))
+                .ReturnsLazily(
+                    (string _, HttpRequestMessage request) =>
+                    {
+                        capturedRequest = request;
+
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent("{ \"id\": \"abc123\" }", Encoding.UTF8, "application/json")
+                        };
+                    });
+
+            var sourceConnectionDetails = TestHelpers.GetSourceApiConnectionDetails();
+            sourceConnectionDetails.ProfileName = profileName;
+
+            EdFiApiClient SourceApiClientFactory() =>
+                new EdFiApiClient(
+                    "TestSource",
+                    sourceConnectionDetails,
+                    bearerTokenRefreshMinutes: 27,
+                    ignoreSslErrors: true,
+                    httpClientHandler: new HttpClientHandlerFakeBridge(fakeSourceRequestHandler));
+
+            var provider = new ApiSourceResourceItemProvider(
+                new EdFiApiClientProvider(new Lazy<EdFiApiClient>(SourceApiClientFactory)),
+                TestHelpers.GetOptions());
+
+            var (success, _) = await provider.TryGetResourceItemAsync(MissingItemUrl, CancellationToken.None);
+
+            success.ShouldBeTrue();
+            capturedRequest.ShouldNotBeNull();
+
+            var profileAcceptTypes = capturedRequest.Headers.Accept
+                .Select(a => a.MediaType)
+                .Where(m => m.StartsWith("application/vnd.ed-fi.", StringComparison.Ordinal))
+                .ToList();
+
+            if (expectedAcceptType == null)
+            {
+                profileAcceptTypes.ShouldBeEmpty();
+            }
+            else
+            {
+                profileAcceptTypes.ShouldBe(new[] { expectedAcceptType });
+            }
         }
     }
 }
