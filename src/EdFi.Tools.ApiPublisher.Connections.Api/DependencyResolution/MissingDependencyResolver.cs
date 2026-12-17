@@ -176,6 +176,7 @@ public sealed class MissingDependencyResolver
         return new MissingDependencyDetails
         {
             DependentResourceUrl = resourceUrl,
+            DependentSourceId = sourceId,
             DependencyResourceUrl = dependencyResourceUrl,
             ReferenceName = referenceName,
             ReferencedResourceName = referencedResourceName,
@@ -206,6 +207,11 @@ public sealed record MissingDependencyDetails
     /// The relative resource URL of the resource being processed for which a missing dependency was identified.
     /// </summary>
     public string DependentResourceUrl { get; init; }
+
+    /// <summary>
+    /// The source id of the item whose POST needs the missing dependency.
+    /// </summary>
+    public string DependentSourceId { get; init; }
 
     /// <summary>
     /// The property name of the reference which is the missing dependency.
