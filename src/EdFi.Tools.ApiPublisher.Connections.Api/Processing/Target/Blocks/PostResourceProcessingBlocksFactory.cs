@@ -119,7 +119,7 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                         prerequisite => (ResourceUrl: prerequisite, DependencyResourceUrl: h.Path)))
                 .Concat(
                     (createBlocksRequest.MissingReferenceRecovery ?? Array.Empty<MissingReferenceRecovery>())
-                        .Where(r => !string.IsNullOrWhiteSpace(r.Path))
+                        .Where(r => r != null && !string.IsNullOrWhiteSpace(r.Path))
                         .SelectMany(
                             r => (r.DependencyPaths ?? Array.Empty<string>()).Select(
                                 dependency => (ResourceUrl: r.Path, DependencyResourceUrl: dependency))))

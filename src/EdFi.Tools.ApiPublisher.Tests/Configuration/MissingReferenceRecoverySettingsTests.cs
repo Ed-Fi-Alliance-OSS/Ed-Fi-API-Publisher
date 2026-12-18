@@ -7,8 +7,11 @@ using EdFi.Tools.ApiPublisher.Core.Configuration;
 using Microsoft.Extensions.Configuration;
 using NUnit.Framework;
 using Shouldly;
+using System;
 using System.IO;
+using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace EdFi.Tools.ApiPublisher.Tests.Configuration
 {
@@ -39,6 +42,37 @@ namespace EdFi.Tools.ApiPublisher.Tests.Configuration
             settings.MissingReferenceRecovery[0].DependencyPaths.ShouldBe(new[] { "/ed-fi/students", "/ed-fi/sections" });
             settings.MissingReferenceRecovery[1].Path.ShouldBe("/ed-fi/staffSectionAssociations");
             settings.MissingReferenceRecovery[1].DependencyPaths.ShouldBe(new[] { "/ed-fi/staffs" });
+        }
+
+        [TestCase("cli.apiPublisherSettings.json", TestName = "The CLI's settings configure the section and contact associations")]
+        [TestCase("docker.apiPublisherSettings.template.json", TestName = "The Docker image's settings configure the section and contact associations")]
+        public void Shipped_settings_should_configure_the_default_recovery(string fileName)
+        {
+            string json = File.ReadAllText(Path.Combine(TestContext.CurrentContext.TestDirectory, "ShippedSettings", fileName));
+
+            // The Docker template holds unquoted "$VARIABLE" placeholders for its options, so only this section
+            // is bound
+            json = Regex.Replace(json, @"\$[A-Z_]+", "null");
+
+            using var stream = new MemoryStream(Encoding.UTF8.GetBytes(json));
+
+            var recovery = new ConfigurationBuilder()
+                .AddJsonStream(stream)
+                .Build()
+                .GetSection("missingReferenceRecovery")
+                .Get<MissingReferenceRecovery[]>();
+
+            recovery.ShouldNotBeNull();
+
+            recovery.ToDictionary(r => r.Path, r => string.Join(",", r.DependencyPaths), StringComparer.Ordinal)
+                .ShouldBe(
+                    new System.Collections.Generic.Dictionary<string, string>
+                    {
+                        ["/ed-fi/studentSectionAssociations"] = "/ed-fi/students",
+                        ["/ed-fi/staffSectionAssociations"] = "/ed-fi/staffs",
+                        ["/ed-fi/studentContactAssociations"] = "/ed-fi/students",
+                    },
+                    ignoreOrder: true);
         }
 
         [Test]

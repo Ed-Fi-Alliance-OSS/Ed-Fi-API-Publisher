@@ -168,7 +168,7 @@ public sealed class MissingDependencyResolver
 
             return MissingDependencyResolution.NotRecovered(
                 referencedResourceName,
-                $"'{dependencyResourceUrl}' is not configured in 'authorizationFailureHandling'");
+                $"'{dependencyResourceUrl}' is not configured for {resourceUrl} in 'authorizationFailureHandling' or 'missingReferenceRecovery'");
         }
 
         // The operator chose not to publish this resource

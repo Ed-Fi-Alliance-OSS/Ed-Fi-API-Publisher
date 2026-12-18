@@ -741,21 +741,44 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
 
             string dependencyItemHref = $"{dependencyResourceUrl}/0123456789abcdef";
 
-            var fakeTargetRequestHandler = CreateTargetHandlerWithUnresolvedReference(resourceUrl, referencedResourceName, dependencyResourceUrl);
+            // Every attempt reports the missing item, so the association fails
+            var fakeTargetRequestHandler = CreateTargetHandlerWithUnresolvedReference(
+                resourceUrl,
+                referencedResourceName,
+                dependencyResourceUrl,
+                unresolvedReferenceResponses: 10);
+
             var sourceResourceItemProvider = CreateProviderReturning("{ \"id\": \"0123456789abcdef\" }");
 
-            await ProcessAsync(
-                new[] { CreateMessageReferencing(resourceUrl, referencedResourceName, dependencyItemHref) },
-                fakeTargetRequestHandler,
-                sourceResourceItemProvider,
-                new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                missingReferenceRecovery: SectionAssociationRecovery);
+            IReadOnlyCollection<ErrorItemMessage> errors;
+            IReadOnlyList<LogEvent> logEvents;
+
+            using (TestCorrelator.CreateContext())
+            {
+                errors = await ProcessAsync(
+                    new[] { CreateMessageReferencing(resourceUrl, referencedResourceName, dependencyItemHref) },
+                    fakeTargetRequestHandler,
+                    sourceResourceItemProvider,
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                    missingReferenceRecovery: SectionAssociationRecovery);
+
+                logEvents = TestCorrelator.GetLogEventsFromCurrentContext().ToList();
+            }
 
             A.CallTo(() => sourceResourceItemProvider.TryGetResourceItemAsync(A<string>.Ignored, A<CancellationToken>.Ignored))
                 .MustNotHaveHappened();
 
             A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(dependencyResourceUrl), A<HttpRequestMessage>.Ignored))
                 .MustNotHaveHappened();
+
+            // The resolver was reached: the association's error says the dependency is not configured for it
+            errors.ShouldHaveSingleItem().ResourceUrl.ShouldBe(resourceUrl);
+
+            logEvents
+                .Where(e => e.Level == LogEventLevel.Error)
+                .Select(e => e.RenderMessage())
+                .ShouldHaveSingleItem()
+                .ShouldContain($"'{dependencyResourceUrl}' is not configured for {resourceUrl} in 'authorizationFailureHandling' or 'missingReferenceRecovery'");
         }
 
         [Test]
@@ -810,15 +833,17 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
         private static IFakeHttpRequestHandler CreateTargetHandlerWithUnresolvedReference(
             string resourceUrl,
             string referencedResourceName,
-            string dependencyResourceUrl)
+            string dependencyResourceUrl,
+            int unresolvedReferenceResponses = 1)
         {
             var fakeTargetRequestHandler = TestHelpers.GetFakeBaselineTargetApiRequestHandler();
 
-            // The first POST reports the missing item; the retry after it has been posted succeeds
+            // The first POST(s) report the missing item; the retry after that succeeds
             fakeTargetRequestHandler.PostResource(
                 $"{EdFiApiConstants.DataManagementApiSegment}{resourceUrl}",
-                (HttpStatusCode.Conflict, UnresolvedReferenceBody(referencedResourceName)),
-                (HttpStatusCode.OK, (JObject)null));
+                Enumerable.Repeat((HttpStatusCode.Conflict, UnresolvedReferenceBody(referencedResourceName)), unresolvedReferenceResponses)
+                    .Append((HttpStatusCode.OK, (JObject)null))
+                    .ToArray());
 
             fakeTargetRequestHandler.PostResource(
                 $"{EdFiApiConstants.DataManagementApiSegment}{dependencyResourceUrl}",
