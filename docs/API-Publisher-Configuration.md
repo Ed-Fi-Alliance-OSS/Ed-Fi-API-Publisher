@@ -305,10 +305,22 @@ The default configuration is as follows:
     {
       "path": "/ed-fi/staffSectionAssociations",
       "dependencyPaths": ["/ed-fi/staffs"]
+    },
+    {
+      "path": "/ed-fi/studentContactAssociations",
+      "dependencyPaths": ["/ed-fi/students"]
     }
   ]
 }
 ```
+
+The last entry keeps what earlier versions did: a student contact association could already fetch its missing
+student, because students is a configured `path` in `authorizationFailureHandling`.
+
+**Behavior change:** with these defaults, an upgraded run that finds a section association whose student or staff
+member is missing on the target now gets that person from the source and posts it, as it already did for school
+associations. This includes a person outside `--includeOnly`. To keep the earlier behavior, remove the entries (or set
+`"missingReferenceRecovery": []`).
 
 To also fetch a missing section, add `/ed-fi/sections` to the `dependencyPaths` of the section associations. A
 section has references of its own (course offering, location, class period); those are not fetched, so a section whose
