@@ -112,6 +112,19 @@ public class ApiSourceResourceItemProvider : ISourceResourceItemProvider
             _logger.Fatal(ex, message);
             return (false, null);
         }
+        catch (HttpRequestException ex)
+        {
+            // A connection failure is reported as an item the source did not return, so that the item that needs
+            // it fails with that reason instead of faulting the resource's processing
+            _logger.Warning(ex, "GET request from source API for '{ResourceItemUrl}' reference failed: {Message}", resourceItemUrl, ex.Message);
+            return (false, null);
+        }
+        catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // HttpClient's own timeout (not a cancellation of the run)
+            _logger.Warning(ex, "GET request from source API for '{ResourceItemUrl}' reference timed out.", resourceItemUrl);
+            return (false, null);
+        }
         //----------------------------------------------------------------------------------------------
     }
 }

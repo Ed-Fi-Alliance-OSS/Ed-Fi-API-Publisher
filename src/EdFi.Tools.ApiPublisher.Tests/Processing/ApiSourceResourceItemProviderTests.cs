@@ -114,6 +114,34 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
         }
     
 
+        [Test]
+        public async Task Should_report_the_item_as_not_returned_when_the_source_request_throws()
+        {
+            TestHelpers.InitializeLogging();
+
+            var fakeSourceRequestHandler = TestHelpers.GetFakeBaselineSourceApiRequestHandler();
+
+            A.CallTo(() => fakeSourceRequestHandler.Get(A<string>.That.EndsWith(MissingItemUrl), A<HttpRequestMessage>.Ignored))
+                .Throws(new HttpRequestException("Connection refused"));
+
+            EdFiApiClient SourceApiClientFactory() =>
+                new EdFiApiClient(
+                    "TestSource",
+                    TestHelpers.GetSourceApiConnectionDetails(),
+                    bearerTokenRefreshMinutes: 27,
+                    ignoreSslErrors: true,
+                    httpClientHandler: new HttpClientHandlerFakeBridge(fakeSourceRequestHandler));
+
+            var provider = new ApiSourceResourceItemProvider(
+                new EdFiApiClientProvider(new Lazy<EdFiApiClient>(SourceApiClientFactory)),
+                TestHelpers.GetOptions());
+
+            var (success, itemJson) = await provider.TryGetResourceItemAsync(MissingItemUrl, CancellationToken.None);
+
+            success.ShouldBeFalse();
+            itemJson.ShouldBeNull();
+        }
+
         [TestCase("SomeProfile", "application/vnd.ed-fi.student.someprofile.readable+json")]
         [TestCase(null, null)]
         public async Task Should_read_the_item_through_the_source_profile_when_one_is_configured(
