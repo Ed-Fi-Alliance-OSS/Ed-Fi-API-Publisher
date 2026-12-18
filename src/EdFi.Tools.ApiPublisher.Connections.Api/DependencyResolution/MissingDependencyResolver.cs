@@ -5,6 +5,7 @@
 
 using System.Collections.Concurrent;
 using System.Net;
+using System.Text.RegularExpressions;
 using EdFi.Tools.ApiPublisher.Core.Extensions;
 using Newtonsoft.Json.Linq;
 using Serilog;
@@ -28,6 +29,12 @@ public sealed class MissingDependencyResolver
 
     // Resources the source connection excludes with "excludeOnly"
     private readonly IReadOnlySet<string> _excludedResourceUrls;
+
+    // A path segment of an Ed-Fi resource item URL: a schema, a resource collection or a resource id
+    private static readonly Regex ResourcePathSegmentRegex = new(
+        "^[A-Za-z0-9-]{1,128}$",
+        RegexOptions.CultureInvariant,
+        TimeSpan.FromSeconds(1));
 
     // Recovery warnings already reported at Warning level, shared for the whole run
     private readonly ConcurrentDictionary<string, byte> _warningIssuedByKey;
@@ -80,20 +87,23 @@ public sealed class MissingDependencyResolver
     }
 
     /// <summary>
-    /// Identifies the missing dependency to retrieve from the source, or explains (in the log) why there is none.
+    /// Identifies the missing dependency to retrieve from the source, or why there is none.
     /// </summary>
     /// <param name="resourceUrl">The resource whose POST failed (e.g. "/ed-fi/studentSchoolAssociations").</param>
     /// <param name="sourceId">The source id of the item whose POST failed, for the log.</param>
     /// <param name="item">The item that was posted, which holds the references and their links.</param>
     /// <param name="responseContent">The body of the failed POST response.</param>
-    /// <returns>The missing dependency to retrieve, or null.</returns>
-    public MissingDependencyDetails TryResolve(string resourceUrl, string sourceId, JObject item, string responseContent)
+    /// <returns>
+    /// The missing dependency to retrieve; or, for an unresolved reference that is not retrieved, why not; or
+    /// <see cref="MissingDependencyResolution.None" /> when the response is not an unresolved reference.
+    /// </returns>
+    public MissingDependencyResolution TryResolve(string resourceUrl, string sourceId, JObject item, string responseContent)
     {
         var (isUnresolvedReference, referencedResourceName) = UnresolvedReferenceParser.Parse(responseContent);
 
         if (!isUnresolvedReference)
         {
-            return null;
+            return MissingDependencyResolution.None;
         }
 
         if (referencedResourceName == null)
@@ -106,7 +116,7 @@ public sealed class MissingDependencyResolver
                 resourceUrl,
                 sourceId);
 
-            return null;
+            return MissingDependencyResolution.NotRecovered(null, "the target did not name the referenced resource");
         }
 
         // The reference property is inferred from the resource name in the message. This is a bit fragile,
@@ -117,9 +127,9 @@ public sealed class MissingDependencyResolver
         string referenceName = referencedResourceName.ToCamelCase() + "Reference";
 
         // Get the missing reference's source URL
-        string dependencyItemUrl = item.SelectToken($"{referenceName}.link.href")?.Value<string>();
+        string dependencyItemHref = item.SelectToken($"{referenceName}.link.href")?.Value<string>();
 
-        if (dependencyItemUrl == null)
+        if (dependencyItemHref == null)
         {
             LogWarningOnce(
                 $"href:{resourceUrl}:{referenceName}",
@@ -128,18 +138,23 @@ public sealed class MissingDependencyResolver
                 sourceId,
                 referenceName);
 
-            return null;
+            return MissingDependencyResolution.NotRecovered(
+                referencedResourceName,
+                $"the item has no link for '{referenceName}' (the source must include links in its responses)");
         }
 
-        // URL is expected to end with "/{schema}/{resource}/{id}"
-        var parts = dependencyItemUrl.Split('/');
+        // The link is expected to end with "/{schema}/{resource}/{id}". Only those segments are used, so the
+        // GET goes to the source's own data segment whatever else the link holds.
+        var parts = dependencyItemHref.Split('/');
 
-        if (parts.Length < 3)
+        if (parts.Length < 3 || !parts[^3..].All(ResourcePathSegmentRegex.IsMatch))
         {
             _logger.Warning("{ResourceUrl} (source id: {Id}): Unable to identify missing dependency resource URL from the supplied dependency item URL '{DependencyItemUrl}'.",
-                resourceUrl, sourceId, dependencyItemUrl);
+                resourceUrl, sourceId, dependencyItemHref);
 
-            return null;
+            return MissingDependencyResolution.NotRecovered(
+                referencedResourceName,
+                $"its link '{dependencyItemHref}' is not a resource item URL");
         }
 
         string dependencyResourceUrl = $"/{parts[^3]}/{parts[^2]}";
@@ -156,7 +171,9 @@ public sealed class MissingDependencyResolver
                     resourceUrl, sourceId, referencedResourceName, dependencyResourceUrl);
             }
 
-            return null;
+            return MissingDependencyResolution.NotRecovered(
+                referencedResourceName,
+                $"'{dependencyResourceUrl}' is not configured in 'authorizationFailureHandling'");
         }
 
         // The operator chose not to publish this resource
@@ -170,18 +187,23 @@ public sealed class MissingDependencyResolver
                 referencedResourceName,
                 dependencyResourceUrl);
 
-            return null;
+            return MissingDependencyResolution.NotRecovered(
+                referencedResourceName,
+                $"'{dependencyResourceUrl}' is excluded with 'excludeOnly'");
         }
 
-        return new MissingDependencyDetails
-        {
-            DependentResourceUrl = resourceUrl,
-            DependentSourceId = sourceId,
-            DependencyResourceUrl = dependencyResourceUrl,
-            ReferenceName = referenceName,
-            ReferencedResourceName = referencedResourceName,
-            SourceDependencyItemUrl = dependencyItemUrl,
-        };
+        return new MissingDependencyResolution(
+            new MissingDependencyDetails
+            {
+                DependentResourceUrl = resourceUrl,
+                DependentSourceId = sourceId,
+                DependencyResourceUrl = dependencyResourceUrl,
+                ReferenceName = referenceName,
+                ReferencedResourceName = referencedResourceName,
+                SourceDependencyItemUrl = $"{dependencyResourceUrl}/{parts[^1]}",
+            },
+            referencedResourceName,
+            null);
     }
 
     private void LogWarningOnce(string key, string messageTemplate, params object[] propertyValues)
@@ -196,6 +218,25 @@ public sealed class MissingDependencyResolver
             _logger.Debug(messageTemplate, propertyValues);
         }
     }
+}
+
+/// <summary>
+/// The outcome of <see cref="MissingDependencyResolver.TryResolve" /> for a failed POST.
+/// </summary>
+/// <param name="Details">The missing dependency to retrieve, or null.</param>
+/// <param name="ReferencedResourceName">The resource the target named as missing, or null.</param>
+/// <param name="NotRecoveredReason">Why an unresolved reference is not retrieved from the source, or null.</param>
+public readonly record struct MissingDependencyResolution(
+    MissingDependencyDetails Details,
+    string ReferencedResourceName,
+    string NotRecoveredReason)
+{
+    /// <summary>The response does not report an unresolved reference.</summary>
+    public static MissingDependencyResolution None => default;
+
+    /// <summary>An unresolved reference that is not retrieved from the source, and why.</summary>
+    public static MissingDependencyResolution NotRecovered(string referencedResourceName, string reason)
+        => new(null, referencedResourceName, reason);
 }
 
 /// <summary>
@@ -224,7 +265,7 @@ public sealed record MissingDependencyDetails
     public string ReferencedResourceName { get; init; }
 
     /// <summary>
-    /// The URL of the source item that is missing on the target.
+    /// The source URL of the item that is missing on the target ("/{schema}/{resource}/{id}").
     /// </summary>
     public string SourceDependencyItemUrl { get; init; }
 

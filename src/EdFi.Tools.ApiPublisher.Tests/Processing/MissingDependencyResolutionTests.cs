@@ -372,15 +372,20 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
         {
             TestHelpers.InitializeLogging();
 
+            // Every attempt of both associations (3 each) reports the missing student, so that each deferred
+            // student is posted once whatever order the attempts run in
             var fakeTargetRequestHandler = CreateTargetHandlerWithUnresolvedStudentReference(
                 studentPostStatus: HttpStatusCode.Forbidden,
-                unresolvedReferenceResponses: 2);
+                unresolvedReferenceResponses: 6);
 
-            // Two associations referencing missing students; both dependency posts are Forbidden and deferred
+            // Two associations referencing two missing students; both dependency posts are Forbidden and deferred
+            var secondAssociation = CreateStudentSchoolAssociationMessage(CancellationToken.None, hasAuthorizationRetryPipeline: false);
+            secondAssociation.Item["studentReference"]["link"]["href"] = "/ed-fi/students/def789";
+
             var messages = new[]
             {
                 CreateStudentSchoolAssociationMessage(CancellationToken.None, hasAuthorizationRetryPipeline: false),
-                CreateStudentSchoolAssociationMessage(CancellationToken.None, hasAuthorizationRetryPipeline: false),
+                secondAssociation,
             };
 
             var retryPipelineResourcePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Students };
@@ -530,8 +535,97 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
             logEvents
                 .Where(e => e.Level == LogEventLevel.Error)
                 .Select(e => e.RenderMessage())
-                .Count(m => m.Contains(StudentSchoolAssociations) && m.Contains("Retrieving the missing 'Student' from the source did not resolve it: the source did not return"))
+                .Count(m => m.Contains(StudentSchoolAssociations) && m.Contains("The missing 'Student' reference was not recovered from the source: the source did not return"))
                 .ShouldBe(2);
+        }
+
+        [Test]
+        public async Task Missing_item_deferred_to_the_authorization_retry_pass_should_be_requested_once_and_explain_the_failure()
+        {
+            TestHelpers.InitializeLogging();
+
+            // Every POST of the association reports the missing student; the student's POST is Forbidden
+            var fakeTargetRequestHandler = CreateTargetHandlerWithUnresolvedStudentReference(
+                studentPostStatus: HttpStatusCode.Forbidden,
+                unresolvedReferenceResponses: 10,
+                unresolvedReference: (HttpStatusCode.Conflict, JObject.Parse(Ods7UnresolvedStudentReference)));
+
+            var sourceResourceItemProvider = CreateProviderReturningMissingStudent();
+
+            IReadOnlyCollection<ErrorItemMessage> errors;
+            IReadOnlyList<LogEvent> logEvents;
+
+            using (TestCorrelator.CreateContext())
+            {
+                errors = await ProcessAsync(
+                    new[] { CreateStudentSchoolAssociationMessage(CancellationToken.None, hasAuthorizationRetryPipeline: false) },
+                    fakeTargetRequestHandler,
+                    sourceResourceItemProvider,
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Students });
+
+                logEvents = TestCorrelator.GetLogEventsFromCurrentContext().ToList();
+            }
+
+            // Deferred once, not fetched and posted again on every retry of the association
+            A.CallTo(() => sourceResourceItemProvider.TryGetResourceItemAsync(MissingStudentHref, A<CancellationToken>.Ignored))
+                .MustHaveHappenedOnceExactly();
+
+            A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(Students), A<HttpRequestMessage>.Ignored))
+                .MustHaveHappenedOnceExactly();
+
+            errors.ShouldHaveSingleItem().ResourceUrl.ShouldBe(StudentSchoolAssociations);
+
+            logEvents
+                .Where(e => e.Level == LogEventLevel.Error)
+                .Select(e => e.RenderMessage())
+                .Where(m => m.Contains(StudentSchoolAssociations))
+                .ShouldHaveSingleItem()
+                .ShouldContain("the target refused the POST to /ed-fi/students (source id: abc123) with status 'Forbidden', so it is left to the authorization retry pass");
+        }
+
+        [Test]
+        public async Task Missing_reference_without_a_link_should_not_be_fetched_and_should_explain_the_failure()
+        {
+            TestHelpers.InitializeLogging();
+
+            var fakeTargetRequestHandler = CreateTargetHandlerWithUnresolvedStudentReference(
+                studentPostStatus: HttpStatusCode.OK,
+                unresolvedReferenceResponses: 10,
+                unresolvedReference: (HttpStatusCode.Conflict, JObject.Parse(Ods7UnresolvedStudentReference)));
+
+            var sourceResourceItemProvider = CreateProviderReturningMissingStudent();
+
+            // The source did not include links (FeatureManagement:ResourceLinks off)
+            var message = CreateStudentSchoolAssociationMessage(CancellationToken.None, hasAuthorizationRetryPipeline: false);
+            ((JObject)message.Item["studentReference"]).Remove("link");
+
+            IReadOnlyCollection<ErrorItemMessage> errors;
+            IReadOnlyList<LogEvent> logEvents;
+
+            using (TestCorrelator.CreateContext())
+            {
+                errors = await ProcessAsync(
+                    new[] { message },
+                    fakeTargetRequestHandler,
+                    sourceResourceItemProvider,
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+                logEvents = TestCorrelator.GetLogEventsFromCurrentContext().ToList();
+            }
+
+            A.CallTo(() => sourceResourceItemProvider.TryGetResourceItemAsync(A<string>.Ignored, A<CancellationToken>.Ignored))
+                .MustNotHaveHappened();
+
+            A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(Students), A<HttpRequestMessage>.Ignored))
+                .MustNotHaveHappened();
+
+            errors.ShouldHaveSingleItem().ResourceUrl.ShouldBe(StudentSchoolAssociations);
+
+            logEvents
+                .Where(e => e.Level == LogEventLevel.Error)
+                .Select(e => e.RenderMessage())
+                .ShouldHaveSingleItem()
+                .ShouldContain("The missing 'Student' reference was not recovered from the source: the item has no link for 'studentReference'");
         }
 
         [Test]
@@ -546,6 +640,7 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
 
             var sourceResourceItemProvider = CreateProviderReturningMissingStudent();
             var runSummaryCollector = A.Fake<IRunSummaryCollector>();
+            var stageErrors = new BufferBlock<ErrorItemMessage>();
 
             IReadOnlyCollection<ErrorItemMessage> errors;
             IReadOnlyList<LogEvent> logEvents;
@@ -557,7 +652,8 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
                     fakeTargetRequestHandler,
                     sourceResourceItemProvider,
                     new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                    runSummaryCollector: runSummaryCollector);
+                    runSummaryCollector: runSummaryCollector,
+                    errorHandlingBlock: stageErrors);
 
                 logEvents = TestCorrelator.GetLogEventsFromCurrentContext().ToList();
             }
@@ -568,13 +664,16 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
             A.CallTo(() => fakeTargetRequestHandler.Post(A<string>.That.EndsWith(Students), A<HttpRequestMessage>.Ignored))
                 .MustHaveHappenedOnceExactly();
 
-            // The student is a document of its own resource: attempted, then failed
+            // The student is a document of its own resource: attempted, then failed. Its error is published to
+            // the stage's errors like any other, which counts it, rather than only counted.
             A.CallTo(() => runSummaryCollector.AddAttemptedItems(Students, 1)).MustHaveHappenedOnceExactly();
 
-            A.CallTo(() => runSummaryCollector.AddError(
-                    PublishingStage.Upserts,
-                    A<ErrorItemMessage>.That.Matches(e => e.ResourceUrl == Students && e.ResponseStatus == HttpStatusCode.BadRequest)))
-                .MustHaveHappenedOnceExactly();
+            stageErrors.TryReceiveAll(out var publishedErrors).ShouldBeTrue();
+            publishedErrors.ShouldHaveSingleItem().ShouldSatisfyAllConditions(
+                e => e.ResourceUrl.ShouldBe(Students),
+                e => e.ResponseStatus.ShouldBe(HttpStatusCode.BadRequest));
+
+            A.CallTo(() => runSummaryCollector.AddError(A<PublishingStage>.Ignored, A<ErrorItemMessage>.Ignored)).MustNotHaveHappened();
 
             // The association fails once, and says why
             errors.ShouldHaveSingleItem().ResourceUrl.ShouldBe(StudentSchoolAssociations);
@@ -584,7 +683,7 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
                 .Select(e => e.RenderMessage())
                 .Where(m => m.Contains(StudentSchoolAssociations))
                 .ShouldHaveSingleItem()
-                .ShouldContain("the target rejected the POST to /ed-fi/students with status 'BadRequest'");
+                .ShouldContain("the target rejected the POST to /ed-fi/students (source id: abc123) with status 'BadRequest'");
         }
 
         private static IFakeHttpRequestHandler CreateTargetHandlerWithUnresolvedStudentReference(
@@ -671,7 +770,8 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
             ISourceResourceItemProvider sourceResourceItemProvider,
             IReadOnlySet<string> authorizationRetryPipelineResourcePaths,
             string excludeOnly = null,
-            IRunSummaryCollector runSummaryCollector = null)
+            IRunSummaryCollector runSummaryCollector = null,
+            ITargetBlock<ErrorItemMessage> errorHandlingBlock = null)
         {
             var targetApiConnectionDetails = TestHelpers.GetTargetApiConnectionDetails();
 
@@ -713,7 +813,7 @@ namespace EdFi.Tools.ApiPublisher.Tests.Processing
             var createBlocksRequest = new CreateBlocksRequest(
                 TestHelpers.GetOptions(),
                 authorizationFailureHandling,
-                new BufferBlock<ErrorItemMessage>(),
+                errorHandlingBlock ?? new BufferBlock<ErrorItemMessage>(),
                 javaScriptModuleFactory: null,
                 authorizationRetryPipelineResourcePaths);
 
