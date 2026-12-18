@@ -89,7 +89,10 @@ public class StreamingResourceProcessor : IStreamingResourceProcessor
                 processingContext.AuthorizationFailureHandling,
                 processingContext.StageErrorsBlock,
                 processingContext.JavaScriptModuleFactory,
-                retryPipelineResourcePaths);
+                retryPipelineResourcePaths)
+            {
+                MissingReferenceRecovery = processingContext.MissingReferenceRecovery,
+            };
 
             // This creates the actual processing sub-pipeline ingesting TProcessDataMessage through to ErrorItemMessages
             var (processingInputBlock, processingOutputBlock) = createProcessingBlocks(createBlocksRequest);

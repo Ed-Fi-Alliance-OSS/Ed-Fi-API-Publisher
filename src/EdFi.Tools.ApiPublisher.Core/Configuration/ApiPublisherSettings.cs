@@ -16,12 +16,35 @@ namespace EdFi.Tools.ApiPublisher.Core.Configuration
         public AuthorizationFailureHandling[] AuthorizationFailureHandling { get; set; }
 
         public string[] ResourcesWithUpdatableKeys { get; set; }
+
+        /// <summary>
+        /// Resources whose POST may retrieve a missing referenced item from the source, in addition to the
+        /// "updatePrerequisitePaths" of <see cref="AuthorizationFailureHandling" /> (see APIPUB-173).
+        /// </summary>
+        public MissingReferenceRecovery[] MissingReferenceRecovery { get; set; }
     }
 
     public class AuthorizationFailureHandling
     {
         public string Path { get; set; }
         public string[] UpdatePrerequisitePaths { get; set; }
+    }
+
+    /// <summary>
+    /// Lets a resource retrieve a referenced item from the source when the target reports it missing, then retry.
+    /// Unlike <see cref="AuthorizationFailureHandling" />, it creates no authorization retry ("#Retry") pass.
+    /// </summary>
+    public class MissingReferenceRecovery
+    {
+        /// <summary>
+        /// The resource whose POST may fail with an unresolved reference (e.g. "/ed-fi/studentSectionAssociations").
+        /// </summary>
+        public string Path { get; set; }
+
+        /// <summary>
+        /// The referenced resources that may be retrieved from the source for it (e.g. "/ed-fi/students").
+        /// </summary>
+        public string[] DependencyPaths { get; set; }
     }
 
     public class Options

@@ -29,6 +29,11 @@ namespace EdFi.Tools.ApiPublisher.Core.Configuration
         }
 
         public AuthorizationFailureHandling[] AuthorizationFailureHandling { get; }
+
+        /// <summary>
+        /// Resources whose POST may retrieve a missing referenced item from the source (see APIPUB-173).
+        /// </summary>
+        public MissingReferenceRecovery[] MissingReferenceRecovery { get; init; } = Array.Empty<MissingReferenceRecovery>();
         public string[] ResourcesWithUpdatableKeys { get; }
 
         public Func<string> JavascriptModuleFactory { get; }
