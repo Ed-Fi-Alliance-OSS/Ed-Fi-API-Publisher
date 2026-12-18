@@ -234,7 +234,8 @@ The default configuration is as follows:
 
 ### Missing person on the target
 
-When a POST of an `updatePrerequisitePaths` resource fails because the person it references does not exist on the
+When a POST of an `updatePrerequisitePaths` resource, or of a resource configured in
+[`missingReferenceRecovery`](#missing-reference-recovery), fails because the item it references does not exist on the
 target, Publisher gets that person from the source through the reference's link, posts it to the target, and then
 retries the original POST. This covers an incremental run whose change window holds the association but not the
 person.
@@ -248,17 +249,79 @@ The target reports a missing person in one of these forms:
 
 Scope:
 
-- Only resources configured as a `path` (students, staffs and contacts by default) are fetched. Any other missing
+- Only the resources configured for the failing resource are fetched: the `path` it is a prerequisite of (students,
+  staffs and contacts by default), and its `dependencyPaths` in `missingReferenceRecovery`. Any other missing
   reference, such as a school behind an `educationOrganizationReference`, is left to the normal retry.
+- One level only: an item fetched this way does not fetch its own missing references. If it fails, the error of the
+  item that needed it says so.
 - A resource skipped with `--excludeOnly` is not fetched.
 - With `--includeOnly`, the person is fetched even when its resource is not in the list: only the person the
   association references is published, so the association can be posted. (`--include` already publishes the person
   resources as dependencies.)
+
+Behavior:
+
+- The person is read through the source Profile (`sourceProfileName`), like every other source read.
+- A person that is published this way is logged at Information level, with the association that needed it, and is
+  counted in the run summary for its own resource. When that resource has an authorization retry pass (students,
+  staffs and contacts by default), its row reports that pass, which does not include the recovered person.
+- If the source does not return the person, or the target rejects or defers it (a `403 Forbidden` left to the
+  authorization retry pass), Publisher does not try again in the same run, for that association or any other that
+  references the same person. A rejected person's own error is published like any other.
+- When the association still fails, its error says why the missing reference was not recovered: for example, the
+  source did not return the person, the target rejected it, the resource is not configured or is excluded, or the
+  association has no link to the person.
 
 Requirements:
 
 - The source must include links in its responses (`FeatureManagement:ResourceLinks` enabled in ODS/API).
 - The source key must be able to get the person by id.
 
-Not covered: targets other than ODS/API, such as the Ed-Fi Data Management Service, and section associations, which
-are not `updatePrerequisitePaths` resources.
+Not covered: targets other than ODS/API, such as the Ed-Fi Data Management Service.
+
+## Missing Reference Recovery
+
+Lets other resources use the recovery above, without the authorization retry pass that `authorizationFailureHandling`
+adds. Section associations are the common case: at the start of a school year an incremental run can hold the
+association but not the new student or staff member it references.
+
+NOTE: This part of the configuration can only be defined in the _publisherSettings.json_ file.
+
+| JSON Path                                     | Description                                                                                                  |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| /missingReferenceRecovery\[\*]                 | A resource whose POST may fetch a missing referenced item from the source.                                   |
+| /missingReferenceRecovery\[\*]/path            | The partial path for the resource (e.g. _/ed-fi/studentSectionAssociations_).                                |
+| /missingReferenceRecovery\[\*]/dependencyPaths | The partial paths of the referenced resources that may be fetched for it (e.g. _/ed-fi/students_).           |
+
+The default configuration is as follows:
+
+```json
+{
+  "missingReferenceRecovery": [
+    {
+      "path": "/ed-fi/studentSectionAssociations",
+      "dependencyPaths": ["/ed-fi/students"]
+    },
+    {
+      "path": "/ed-fi/staffSectionAssociations",
+      "dependencyPaths": ["/ed-fi/staffs"]
+    },
+    {
+      "path": "/ed-fi/studentContactAssociations",
+      "dependencyPaths": ["/ed-fi/students"]
+    }
+  ]
+}
+```
+
+The last entry keeps what earlier versions did: a student contact association could already fetch its missing
+student, because students is a configured `path` in `authorizationFailureHandling`.
+
+**Behavior change:** with these defaults, an upgraded run that finds a section association whose student or staff
+member is missing on the target now gets that person from the source and posts it, as it already did for school
+associations. This includes a person outside `--includeOnly`. To keep the earlier behavior, remove the entries (or set
+`"missingReferenceRecovery": []`).
+
+To also fetch a missing section, add `/ed-fi/sections` to the `dependencyPaths` of the section associations. A
+section has references of its own (course offering, location, class period); those are not fetched, so a section whose
+own references are also missing still fails.
