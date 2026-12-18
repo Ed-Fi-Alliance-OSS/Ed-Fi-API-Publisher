@@ -4,8 +4,8 @@
 # See the LICENSE and NOTICES files in the project root for more information.
 
 
-# tag sdk:10.0.405-alpine3.24 (.NET 10.0.16)
-FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine@sha256:044eb0d119adb0b9f8a2a9ad039742d61aa70ff17a8e9d67648464250da0193e AS build
+# tag sdk:10.0.405-alpine3.25 (.NET 10.0.16)
+FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine3.25@sha256:13358777d2b00b97ba6b357a97a16907f57a87c36755c8acc78870a0a12f367c AS build
 WORKDIR /source
 
 COPY ./.editorconfig .editorconfig
@@ -37,8 +37,8 @@ FROM build AS publish
 RUN dotnet publish -c Release -o /app/EdFi.Tools.ApiPiblisher.Cli --no-build --nologo
 
 
-# Tag aspnet:10.0.16-alpine3.24
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine@sha256:9dd98219c969bce690111b002347724bbcb903c4604ec3bd09b452ed640b816a
+# Tag aspnet:10.0.16-alpine3.25
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine3.25@sha256:1a4be4c6917001c0b73a6274eaac9527babfc805d9b8bc9e2922a7b515daef8d
 LABEL maintainer="Ed-Fi Alliance, LLC and Contributors <techsupport@ed-fi.org>"
 
 # Alpine image does not contain Globalization Cultures library so we need to install ICU library to get fopr LINQ expression to work
@@ -54,7 +54,7 @@ COPY ./Docker/logging.template.json /app/logging.template.json
 COPY ./Docker/plainTextNamedConnections.template.json /app/plainTextNamedConnections.template.json
 COPY ./Docker/run.sh /app/run.sh
 
-RUN apk --no-cache add --upgrade dos2unix=~7 bash=~5 openssl=~3.5 gettext-envsubst=~1 icu=~78 curl=~8 && \
+RUN apk --no-cache add --upgrade busybox=~1.38 dos2unix=~7 bash=~5 openssl=~3.5 gettext-envsubst=~1 icu=~78 curl=~8 && \
     dos2unix /app/*.json && \
     dos2unix /app/*.sh && \
     chmod 700 /app/*.sh -- ** && \
