@@ -234,6 +234,7 @@ namespace EdFi.Tools.ApiPublisher.Core.Processing
 
                 // Process all the "Upserts"
                 var postOutcomes = ProcessUpsertsToCompletion(
+                    configuration.MissingReferenceRecovery,
                     dependencyKeysByResourceKey,
                     options,
                     authorizationFailureHandling,
@@ -881,6 +882,7 @@ namespace EdFi.Tools.ApiPublisher.Core.Processing
         }
 
         private ResourceStreamingOutcome[] ProcessUpsertsToCompletion(
+            MissingReferenceRecovery[] missingReferenceRecovery,
             IDictionary<string, string[]> postDependenciesByResourcePath,
             Options options,
             AuthorizationFailureHandling[] authorizationFailureHandling,
@@ -911,7 +913,10 @@ namespace EdFi.Tools.ApiPublisher.Core.Processing
                 authorizationFailureHandling,
                 Array.Empty<string>(),
                 javascriptModuleFactory,
-                null);
+                null)
+            {
+                MissingReferenceRecovery = missingReferenceRecovery,
+            };
 
             // Start processing resources in dependency order
             var streamingPagesOfPostsByResourcePath = initiator.Start(processingContext, cancellationToken);
@@ -1517,6 +1522,11 @@ namespace EdFi.Tools.ApiPublisher.Core.Processing
         Func<string> JavaScriptModuleFactory,
         string ResourceUrlPathSuffix)
     {
+        /// <summary>
+        /// Resources whose POST may retrieve a missing referenced item from the source (see APIPUB-173).
+        /// </summary>
+        public MissingReferenceRecovery[] MissingReferenceRecovery { get; init; } = Array.Empty<MissingReferenceRecovery>();
+
         public override string ToString()
         {
             return

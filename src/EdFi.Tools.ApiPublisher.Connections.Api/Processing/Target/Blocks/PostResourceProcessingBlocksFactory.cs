@@ -111,11 +111,19 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
             var ignoredResourceByUrl = new ConcurrentDictionary<string, bool>();
 
             // An update prerequisite (e.g. "/ed-fi/studentSchoolAssociations") may retrieve the resource it is a
-            // prerequisite of (e.g. "/ed-fi/students") from the source when the target reports it missing
-            var dependencyResourceUrlsByResourceUrl = createBlocksRequest.AuthorizationFailureHandling
+            // prerequisite of (e.g. "/ed-fi/students") from the source when the target reports it missing, and so
+            // may any resource configured in "missingReferenceRecovery" for its dependency paths
+            var dependencyResourceUrlsByResourceUrl = (createBlocksRequest.AuthorizationFailureHandling ?? Array.Empty<AuthorizationFailureHandling>())
                 .SelectMany(
-                    h => h.UpdatePrerequisitePaths.Select(
+                    h => (h.UpdatePrerequisitePaths ?? Array.Empty<string>()).Select(
                         prerequisite => (ResourceUrl: prerequisite, DependencyResourceUrl: h.Path)))
+                .Concat(
+                    (createBlocksRequest.MissingReferenceRecovery ?? Array.Empty<MissingReferenceRecovery>())
+                        .Where(r => r != null && !string.IsNullOrWhiteSpace(r.Path))
+                        .SelectMany(
+                            r => (r.DependencyPaths ?? Array.Empty<string>()).Select(
+                                dependency => (ResourceUrl: r.Path, DependencyResourceUrl: dependency))))
+                .Where(x => !string.IsNullOrWhiteSpace(x.DependencyResourceUrl))
                 .GroupBy(x => x.ResourceUrl, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(
                     g => g.Key,
@@ -444,7 +452,12 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                         requestBodyJson,
                         ct);
 
-                    var resolution = await TryGetMissingDependencyDetailsAsync(response, postItemMessage);
+                    // One level only: an item retrieved for another item does not retrieve its own missing references
+                    // (a section's course offering, for example), and its response is not read for them; its
+                    // failure is reported instead
+                    var resolution = isDependencyPost
+                        ? MissingDependencyResolution.None
+                        : await TryGetMissingDependencyDetailsAsync(response, postItemMessage);
 
                     if (resolution.Details != null)
                     {

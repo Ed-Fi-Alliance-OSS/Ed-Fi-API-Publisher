@@ -24,9 +24,6 @@ public sealed class MissingDependencyResolver
     // Dependency resources (e.g. "/ed-fi/students") that may be retrieved, by the resource whose POST needs them
     private readonly IReadOnlyDictionary<string, IReadOnlySet<string>> _dependencyResourceUrlsByResourceUrl;
 
-    // Every dependency resource configured for any resource
-    private readonly HashSet<string> _configuredDependencyResourceUrls;
-
     // Resources the source connection excludes with "excludeOnly"
     private readonly IReadOnlySet<string> _excludedResourceUrls;
 
@@ -54,10 +51,6 @@ public sealed class MissingDependencyResolver
     {
         _dependencyResourceUrlsByResourceUrl = new Dictionary<string, IReadOnlySet<string>>(
             dependencyResourceUrlsByResourceUrl,
-            StringComparer.OrdinalIgnoreCase);
-
-        _configuredDependencyResourceUrls = new HashSet<string>(
-            dependencyResourceUrlsByResourceUrl.Values.SelectMany(v => v),
             StringComparer.OrdinalIgnoreCase);
 
         _excludedResourceUrls = excludedResourceUrls;
@@ -159,21 +152,23 @@ public sealed class MissingDependencyResolver
 
         string dependencyResourceUrl = $"/{parts[^3]}/{parts[^2]}";
 
-        // Only the resources configured as a "path" in authorization failure handling (students, staffs and
-        // contacts by default) are fetched. ODS/API 7.2+ reports any missing reference this way, for example
-        // a school behind an educationOrganizationReference ("The referenced 'EducationOrganization' item
-        // does not exist."), and those are left to the normal retry.
-        if (!_configuredDependencyResourceUrls.Contains(dependencyResourceUrl))
+        // Only the dependencies configured for this resource are fetched: the "path" of the authorization
+        // failure handling entry it is a prerequisite of (students, staffs and contacts by default), and its
+        // "dependencyPaths" in missing reference recovery. ODS/API 7.2+ reports any missing reference this way,
+        // for example a school behind an educationOrganizationReference ("The referenced
+        // 'EducationOrganization' item does not exist."), and those are left to the normal retry.
+        if (!_dependencyResourceUrlsByResourceUrl.TryGetValue(resourceUrl, out var allowedDependencyResourceUrls)
+            || !allowedDependencyResourceUrls.Contains(dependencyResourceUrl))
         {
             if (_logger.IsEnabled(LogEventLevel.Debug))
             {
-                _logger.Debug("{ResourceUrl} (source id: {Id}): Missing '{ReferencedResourceName}' reference was not retrieved from the source because '{DependencyResourceUrl}' is not configured in 'authorizationFailureHandling'.",
+                _logger.Debug("{ResourceUrl} (source id: {Id}): Missing '{ReferencedResourceName}' reference was not retrieved from the source because '{DependencyResourceUrl}' is not configured for this resource in 'authorizationFailureHandling' or 'missingReferenceRecovery'.",
                     resourceUrl, sourceId, referencedResourceName, dependencyResourceUrl);
             }
 
             return MissingDependencyResolution.NotRecovered(
                 referencedResourceName,
-                $"'{dependencyResourceUrl}' is not configured in 'authorizationFailureHandling'");
+                $"'{dependencyResourceUrl}' is not configured for {resourceUrl} in 'authorizationFailureHandling' or 'missingReferenceRecovery'");
         }
 
         // The operator chose not to publish this resource

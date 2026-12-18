@@ -31,6 +31,12 @@ namespace EdFi.Tools.ApiPublisher.Core.Processing.Blocks
 
         public Options Options { get; set; }
         public AuthorizationFailureHandling[] AuthorizationFailureHandling { get; set; }
+
+        /// <summary>
+        /// Resources whose POST may retrieve a missing referenced item from the source, in addition to the
+        /// "updatePrerequisitePaths" of <see cref="AuthorizationFailureHandling" /> (see APIPUB-173).
+        /// </summary>
+        public MissingReferenceRecovery[] MissingReferenceRecovery { get; set; } = Array.Empty<MissingReferenceRecovery>();
         public ITargetBlock<ErrorItemMessage> ErrorHandlingBlock { get; set; }
         public Func<string> JavaScriptModuleFactory { get; }
 

@@ -167,7 +167,10 @@ namespace EdFi.Tools.ApiPublisher.Cli
                     authorizationFailureHandling,
                     resourcesWithUpdatableKeys,
                     configurationStoreSection,
-                    moduleFactory);
+                    moduleFactory)
+                {
+                    MissingReferenceRecovery = publisherSettings.MissingReferenceRecovery ?? Array.Empty<MissingReferenceRecovery>(),
+                };
 
                 var changeProcessor = executionContainer.Resolve<ChangeProcessor>();
 
