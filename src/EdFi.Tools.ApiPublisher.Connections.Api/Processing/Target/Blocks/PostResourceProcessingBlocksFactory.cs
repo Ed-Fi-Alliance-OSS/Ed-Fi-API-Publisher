@@ -6,7 +6,6 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading.Tasks.Dataflow;
 using EdFi.Tools.ApiPublisher.Connections.Api.ApiClientManagement;
 using EdFi.Tools.ApiPublisher.Connections.Api.Configuration;
@@ -48,8 +47,12 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
         // Dependency resources for which a deferred (Forbidden) dependency post has already been reported at Warning level
         private readonly ConcurrentDictionary<string, byte> _dependencyDeferralWarnedByResourceUrl = new();
 
-        // Missing-dependency recovery warnings already reported at Warning level (see LogRecoveryWarningOnce)
+        // Missing-dependency recovery warnings already reported at Warning level (see MissingDependencyResolver)
         private readonly ConcurrentDictionary<string, byte> _recoveryWarningIssuedByKey = new();
+
+        // Why the recovery of a missing item failed, by the item's source URL. A failed recovery is not repeated
+        // on the retries of the item that needs it, nor for other items that reference the same missing item.
+        private readonly ConcurrentDictionary<string, string> _recoveryFailureReasonBySourceItemUrl = new(StringComparer.Ordinal);
 
         // Resources the source connection excludes with "excludeOnly": a missing reference to one of them is not
         // retrieved from the source and posted to the target
@@ -107,20 +110,33 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
 
             var ignoredResourceByUrl = new ConcurrentDictionary<string, bool>();
 
-            var missingDependencyByResourcePath = new Dictionary<string, string>();
+            // An update prerequisite (e.g. "/ed-fi/studentSchoolAssociations") may retrieve the resource it is a
+            // prerequisite of (e.g. "/ed-fi/students") from the source when the target reports it missing, and so
+            // may any resource configured in "missingReferenceRecovery" for its dependency paths
+            var dependencyResourceUrlsByResourceUrl = (createBlocksRequest.AuthorizationFailureHandling ?? Array.Empty<AuthorizationFailureHandling>())
+                .SelectMany(
+                    h => (h.UpdatePrerequisitePaths ?? Array.Empty<string>()).Select(
+                        prerequisite => (ResourceUrl: prerequisite, DependencyResourceUrl: h.Path)))
+                .Concat(
+                    (createBlocksRequest.MissingReferenceRecovery ?? Array.Empty<MissingReferenceRecovery>())
+                        .Where(r => r != null && !string.IsNullOrWhiteSpace(r.Path))
+                        .SelectMany(
+                            r => (r.DependencyPaths ?? Array.Empty<string>()).Select(
+                                dependency => (ResourceUrl: r.Path, DependencyResourceUrl: dependency))))
+                .Where(x => !string.IsNullOrWhiteSpace(x.DependencyResourceUrl))
+                .GroupBy(x => x.ResourceUrl, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(
+                    g => g.Key,
+                    g => (IReadOnlySet<string>)new HashSet<string>(
+                        g.Select(x => x.DependencyResourceUrl),
+                        StringComparer.OrdinalIgnoreCase),
+                    StringComparer.OrdinalIgnoreCase);
 
-            var items = createBlocksRequest.AuthorizationFailureHandling.SelectMany(
-                h => h.UpdatePrerequisitePaths.Select(
-                    prerequisite => new
-                    {
-                        ResourcePath = prerequisite,
-                        DependencyResourcePath = h.Path
-                    }));
-
-            foreach (var item in items)
-            {
-                missingDependencyByResourcePath.Add(item.ResourcePath, item.DependencyResourcePath);
-            }
+            var missingDependencyResolver = new MissingDependencyResolver(
+                dependencyResourceUrlsByResourceUrl,
+                _excludeOnlyResourcePaths,
+                _recoveryWarningIssuedByKey,
+                _logger);
 
             var authorizationRetryPipelineResourcePaths = createBlocksRequest.AuthorizationRetryPipelineResourcePaths;
 
@@ -158,8 +174,9 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                         javaScriptModuleFactory,
                         targetEdFiApiClient,
                         knownUnremediatedRequests,
-                        missingDependencyByResourcePath,
-                        authorizationRetryPipelineResourcePaths);
+                        missingDependencyResolver,
+                        authorizationRetryPipelineResourcePaths,
+                        createBlocksRequest.ErrorHandlingBlock);
 
                     handled = true;
 
@@ -184,12 +201,20 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
             Func<string> javaScriptModuleFactory,
             EdFiApiClient targetEdFiApiClient,
             ConcurrentDictionary<(string resourceUrl, HttpStatusCode statusCode), byte> knownUnremediatedRequests,
-            Dictionary<string, string> missingDependencyByResourcePath,
+            MissingDependencyResolver missingDependencyResolver,
             IReadOnlySet<string> authorizationRetryPipelineResourcePaths,
-            bool isDependencyPost = false)
+            ITargetBlock<ErrorItemMessage> errorHandlingBlock,
+            MissingDependencyDetails resolvedDependency = null,
+            DependencyPostOutcome dependencyPostOutcome = null)
         {
+            // Set when this item was retrieved from the source to resolve a missing reference of another item
+            bool isDependencyPost = resolvedDependency != null;
+
             if (ignoredResourceByUrl.ContainsKey(postItemMessage.ResourceUrl))
             {
+                dependencyPostOutcome?.NotPublished(
+                    $"{postItemMessage.ResourceUrl} is ignored after an authorization failure (treatForbiddenPostAsWarning)");
+
                 // Abandoned by an operator's own choice (treatForbiddenPostAsWarning), so it is not an error,
                 // but it is counted so that the run summary cannot report it as published (APIPUB-120).
                 _runSummaryCollector.AddSkippedItems(
@@ -305,6 +330,10 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                     options.MaxRetryAttempts);
 
                 int attempts = 0;
+
+                // Why the recovery of a missing reference failed, reported with the item's final error
+                (string ReferencedResourceName, string Reason)? recoveryFailure = null;
+
                 // Rate Limit
                 bool isRateLimitingEnabled = options.EnableRateLimit;
                 var retryPolicy = Policy.Handle<Exception>(EdFiApiAuthenticationException.IsNotRepresentedBy)
@@ -314,7 +343,12 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                             (r.StatusCode == HttpStatusCode.Conflict
                                 && !postItemMessage.ResourceUrl.EndsWith("Descriptors", StringComparison.OrdinalIgnoreCase))
                             || r.StatusCode.IsPotentiallyTransientFailure()
-                            || IsUnresolvedReferenceOfPrimaryRelationship(r, postItemMessage)
+                            // Retried after the missing item has been posted, without depending on the generic
+                            // retry of 409 responses
+                            || missingDependencyResolver.IsUnresolvedReferenceOfConfiguredResource(
+                                r.StatusCode,
+                                postItemMessage.ResourceUrl,
+                                () => ReadResponseContent(r))
                             || (!r.IsSuccessStatusCode
                                 && javaScriptModuleFactory != null
                                 && MayHaveRemediation(postItemMessage.ResourceUrl, r.StatusCode)))
@@ -380,6 +414,9 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 {
                     attempts++;
 
+                    // Only the response of the last attempt is reported, so only its recovery failure is
+                    recoveryFailure = null;
+
                     if (_logger.IsEnabled(LogEventLevel.Debug))
                     {
                         if (attempts > 1)
@@ -415,56 +452,25 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                         requestBodyJson,
                         ct);
 
-                    var (hasMissingDependency, missingDependencyDetails) = await TryGetMissingDependencyDetailsAsync(response, postItemMessage);
+                    // One level only: an item retrieved for another item does not retrieve its own missing references
+                    // (a section's course offering, for example), and its response is not read for them; its
+                    // failure is reported instead
+                    var resolution = isDependencyPost
+                        ? MissingDependencyResolution.None
+                        : await TryGetMissingDependencyDetailsAsync(response, postItemMessage);
 
-                    if (hasMissingDependency)
+                    if (resolution.Details != null)
                     {
-                        if (!_sourceCapabilities.SupportsGetItemById)
+                        string reason = await TryRecoverMissingDependencyAsync(resolution.Details, ct);
+
+                        if (reason != null)
                         {
-                            _logger.Warning("{ResourceUrl}: Reference '{ReferenceName}' to resource '{ReferencedResourceName}' could not be automatically resolved because the source connection does not support retrieving items by id.",
-                                postItemMessage.ResourceUrl, missingDependencyDetails.ReferenceName, missingDependencyDetails.ReferencedResourceName);
-
-                            return response;
+                            recoveryFailure = (resolution.ReferencedResourceName, reason);
                         }
-
-                        _logger.Information("{ResourceUrl}: Attempting to retrieve missing '{ReferencedResourceName}' reference based on 'authorizationFailureHandling' metadata in apiPublisherSettings.json.",
-                            postItemMessage.ResourceUrl, missingDependencyDetails.ReferencedResourceName);
-
-                        // The source lookup (and its retry delays) observes the item's token so cancelling the run
-                        // releases this handler instead of leaving it to ride out the source request and retries
-                        var (missingDependencyItemRetrieved, missingItemJson) = await _sourceResourceItemProvider.TryGetResourceItemAsync(
-                            missingDependencyDetails.SourceDependencyItemUrl,
-                            ct);
-
-                        if (missingDependencyItemRetrieved)
-                        {
-                            var missingItem = JObject.Parse(missingItemJson, JsonHelpers.NoLineInfoLoadSettings);
-
-                            var postDependencyItemMessage = new PostItemMessage
-                            {
-                                ResourceUrl = missingDependencyDetails.DependencyResourceUrl,
-                                Item = missingItem,
-                                // Derived from the DEPENDENCY resource's own retry pipeline (not copied from the
-                                // current item): a Forbidden response on this post can only be deferred if the
-                                // dependency resource itself has a "#Retry" pass that will re-publish it.
-                                HasAuthorizationRetryPipeline = authorizationRetryPipelineResourcePaths.Contains(missingDependencyDetails.DependencyResourceUrl),
-
-                                // The dependency is published as part of the pass that needed it
-                                IsAuthorizationRetryPass = postItemMessage.IsAuthorizationRetryPass,
-                                CancellationToken = postItemMessage.CancellationToken,
-                            };
-
-                            await HandlePostItemMessage(
-                                ignoredResourceByUrl,
-                                postDependencyItemMessage,
-                                options,
-                                javaScriptModuleFactory,
-                                targetEdFiApiClient,
-                                knownUnremediatedRequests,
-                                missingDependencyByResourcePath,
-                                authorizationRetryPipelineResourcePaths,
-                                isDependencyPost: true);
-                        }
+                    }
+                    else if (resolution.NotRecoveredReason != null)
+                    {
+                        recoveryFailure = (resolution.ReferencedResourceName, resolution.NotRecoveredReason);
                     }
 
                     return response;
@@ -511,14 +517,17 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                             // An item fetched by id to resolve a missing reference is not necessarily inside the change
                             // window that the retry pass re-streams (unlike a main-pass item, which always is), so the
                             // first such deferral per resource is surfaced at Warning level rather than Debug
-                            _logger.Warning("{ResourceUrl} (source id: {Id}): Authorization failed on POST of an item retrieved to resolve a missing reference -- the item will be re-published by the authorization retry pass after pertinent associations are processed, provided it lies within the current change window. If the reference remains unresolved, the failure of the item that references it will be reported. (Reported once per resource.)",
-                                postItemMessage.ResourceUrl, id);
+                            _logger.Warning("{ResourceUrl} (source id: {Id}): Authorization failed on POST of an item retrieved to resolve a missing reference of {DependentResourceUrl} (source id: {DependentId}) -- the item will be re-published by the authorization retry pass after pertinent associations are processed, provided it lies within the current change window. If the reference remains unresolved, the failure of the item that references it will be reported. (Reported once per resource.)",
+                                postItemMessage.ResourceUrl, id, resolvedDependency.DependentResourceUrl, resolvedDependency.DependentSourceId);
                         }
                         else if (_logger.IsEnabled(LogEventLevel.Debug))
                         {
                             _logger.Debug("{ResourceUrl} (source id: {Id}): Authorization failed -- the item will be re-published by the authorization retry pass after pertinent associations are processed.",
                                 postItemMessage.ResourceUrl, id);
                         }
+
+                        dependencyPostOutcome?.NotPublished(
+                            $"the target refused the POST to {postItemMessage.ResourceUrl} (source id: {id}) with status '{HttpStatusCode.Forbidden}', so it is left to the authorization retry pass");
 
                         // Deferring to the retry pass - no errors to publish
                         return Enumerable.Empty<ErrorItemMessage>();
@@ -538,6 +547,9 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
 
                         ignoredResourceByUrl.TryAdd(postItemMessage.ResourceUrl, true);
 
+                        dependencyPostOutcome?.NotPublished(
+                            $"the target refused the POST to {postItemMessage.ResourceUrl} (source id: {id}) with status '{HttpStatusCode.Forbidden}' (treatForbiddenPostAsWarning)");
+
                         _runSummaryCollector.AddSkippedItems(
                             PublishingStage.Upserts,
                             postItemMessage.ResourceUrl,
@@ -549,7 +561,15 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                     }
 
                     // Error is final, log it and indicate failure for processing
-                    message = $"{postItemMessage.ResourceUrl} (source id: {id}): POST attempt #{attempts} failed with status '{apiResponse.StatusCode}':{Environment.NewLine}{responseContent}";
+                    string recoveryFailureMessage = string.Empty;
+
+                    if (recoveryFailure is var (referencedResourceName, recoveryFailureReason))
+                    {
+                        string missingReference = referencedResourceName == null ? "missing reference" : $"missing '{referencedResourceName}' reference";
+                        recoveryFailureMessage = $" The {missingReference} was not recovered from the source: {recoveryFailureReason}.";
+                    }
+
+                    message = $"{postItemMessage.ResourceUrl} (source id: {id}): POST attempt #{attempts} failed with status '{apiResponse.StatusCode}':{recoveryFailureMessage}{Environment.NewLine}{responseContent}";
                     _logger.Error(message);
 
                     // Publish the failed data (serialized compactly so the queued error doesn't retain the parsed JObject graph)
@@ -568,6 +588,12 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 }
 
                 // Success
+                if (isDependencyPost)
+                {
+                    _logger.Information("{ResourceUrl} (source id: {Id}): Published the item retrieved from the source to resolve the missing '{ReferencedResourceName}' reference of {DependentResourceUrl} (source id: {DependentId}).",
+                        postItemMessage.ResourceUrl, id, resolvedDependency.ReferencedResourceName, resolvedDependency.DependentResourceUrl, resolvedDependency.DependentSourceId);
+                }
+
                 if (attempts > 1)
                 {
                     if (_logger.IsEnabled(LogEventLevel.Information))
@@ -649,30 +675,144 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 }
             }
 
-            bool IsUnresolvedReferenceOfPrimaryRelationship(HttpResponseMessage postItemResponse, PostItemMessage msg)
-            {
-                // Recognizes an unresolved reference with the same parser as TryGetMissingDependencyDetailsAsync, so
-                // retrying after the missing item has been posted does not depend on the generic retry of 409
-                // responses. It does not repeat the fetch checks (link, configured path, excludeOnly): an
-                // unresolved reference that is not fetched is retried as before.
-                return IsUnresolvedReferenceStatus(postItemResponse.StatusCode)
-                    // If resource is a "primary relationship" configured in authorization failure handling
-                    && missingDependencyByResourcePath.ContainsKey(msg.ResourceUrl)
-                    && ParseUnresolvedReference(ReadResponseContent(postItemResponse)).ReferencedResourceName != null;
-            }
-
             bool MayHaveRemediation(string resourceUrl, HttpStatusCode statusCode)
             {
                 return !knownUnremediatedRequests.ContainsKey((resourceUrl, statusCode));
             }
 
-            async Task<(bool success, MissingDependencyDetails)> TryGetMissingDependencyDetailsAsync(HttpResponseMessage postItemResponse, PostItemMessage msg)
+            // Retrieves the missing item from the source and posts it to the target. Returns why that failed, or
+            // null when the item was posted (or deferred to the authorization retry pass).
+            async Task<string> TryRecoverMissingDependencyAsync(MissingDependencyDetails details, CancellationToken ct)
             {
-                if (!IsUnresolvedReferenceStatus(postItemResponse.StatusCode)
-                    // If resource is a "primary relationship" configured in authorization failure handling
-                    || !missingDependencyByResourcePath.ContainsKey(msg.ResourceUrl))
+                string sourceItemUrl = details.SourceDependencyItemUrl;
+
+                if (_recoveryFailureReasonBySourceItemUrl.TryGetValue(sourceItemUrl, out string previousReason))
                 {
-                    return (false, null);
+                    if (_logger.IsEnabled(LogEventLevel.Debug))
+                    {
+                        _logger.Debug("{ResourceUrl} (source id: {Id}): Missing '{ReferencedResourceName}' reference '{SourceItemUrl}' is not retrieved again: {Reason}.",
+                            details.DependentResourceUrl, details.DependentSourceId, details.ReferencedResourceName, sourceItemUrl, previousReason);
+                    }
+
+                    return previousReason;
+                }
+
+                if (!_sourceCapabilities.SupportsGetItemById)
+                {
+                    const string NotSupported = "the source connection does not support retrieving items by id";
+
+                    if (_recoveryFailureReasonBySourceItemUrl.TryAdd(sourceItemUrl, NotSupported))
+                    {
+                        _logger.Warning("{ResourceUrl} (source id: {Id}): Reference '{ReferenceName}' to resource '{ReferencedResourceName}' could not be automatically resolved because the source connection does not support retrieving items by id.",
+                            details.DependentResourceUrl, details.DependentSourceId, details.ReferenceName, details.ReferencedResourceName);
+                    }
+
+                    return NotSupported;
+                }
+
+                if (_logger.IsEnabled(LogEventLevel.Debug))
+                {
+                    _logger.Debug("{ResourceUrl} (source id: {Id}): Attempting to retrieve missing '{ReferencedResourceName}' reference '{SourceItemUrl}' from the source.",
+                        details.DependentResourceUrl, details.DependentSourceId, details.ReferencedResourceName, sourceItemUrl);
+                }
+
+                // The source lookup (and its retry delays) observes the item's token so cancelling the run
+                // releases this handler instead of leaving it to ride out the source request and retries
+                var (missingDependencyItemRetrieved, missingItemJson) = await _sourceResourceItemProvider.TryGetResourceItemAsync(
+                    sourceItemUrl,
+                    ct);
+
+                if (!missingDependencyItemRetrieved)
+                {
+                    // The provider has logged the status the source returned
+                    string notRetrieved = $"the source did not return '{sourceItemUrl}' (see the warning for that GET)";
+                    _recoveryFailureReasonBySourceItemUrl.TryAdd(sourceItemUrl, notRetrieved);
+
+                    return notRetrieved;
+                }
+
+                var missingItem = JObject.Parse(missingItemJson, JsonHelpers.NoLineInfoLoadSettings);
+
+                var postDependencyItemMessage = new PostItemMessage
+                {
+                    ResourceUrl = details.DependencyResourceUrl,
+                    Item = missingItem,
+                    // Derived from the DEPENDENCY resource's own retry pipeline (not copied from the
+                    // current item): a Forbidden response on this post can only be deferred if the
+                    // dependency resource itself has a "#Retry" pass that will re-publish it.
+                    HasAuthorizationRetryPipeline = authorizationRetryPipelineResourcePaths.Contains(details.DependencyResourceUrl),
+
+                    // The dependency is published as part of the pass that needed it
+                    IsAuthorizationRetryPass = postItemMessage.IsAuthorizationRetryPass,
+                    CancellationToken = postItemMessage.CancellationToken,
+                };
+
+                // The retrieved item is a document of the dependency resource that this run read and handed to the
+                // target, so it is counted like one: attempted here, then published, skipped or failed below.
+                // Not when the dependency resource has an authorization retry pass: its row then reports that pass,
+                // which does not include this item, and an attempt counted here would show as a document the run
+                // never resolved (and fail the run). Attempts are only counted on the first pass.
+                if (!postDependencyItemMessage.HasAuthorizationRetryPipeline && !postDependencyItemMessage.IsAuthorizationRetryPass)
+                {
+                    _runSummaryCollector.AddAttemptedItems(details.DependencyResourceUrl, 1);
+                }
+
+                var dependencyPostOutcome = new DependencyPostOutcome();
+
+                var dependencyErrors = (await HandlePostItemMessage(
+                    ignoredResourceByUrl,
+                    postDependencyItemMessage,
+                    options,
+                    javaScriptModuleFactory,
+                    targetEdFiApiClient,
+                    knownUnremediatedRequests,
+                    missingDependencyResolver,
+                    authorizationRetryPipelineResourcePaths,
+                    errorHandlingBlock,
+                    resolvedDependency: details,
+                    dependencyPostOutcome: dependencyPostOutcome)).ToList();
+
+                if (dependencyErrors.Count == 0)
+                {
+                    // Posted, or skipped without an error (deferred to the authorization retry pass, or ignored).
+                    // A skipped item is remembered like a failure, so it is not retrieved and posted again on
+                    // every retry of every item that references it.
+                    if (dependencyPostOutcome.NotPublishedReason is { } notPublished)
+                    {
+                        _recoveryFailureReasonBySourceItemUrl.TryAdd(sourceItemUrl, notPublished);
+                    }
+
+                    return dependencyPostOutcome.NotPublishedReason;
+                }
+
+                // The target rejected the retrieved item; it has been logged at Error level. Its error is published
+                // like any other (and counted as a failure of its resource), and the item that needed it reports
+                // why its reference is unresolved.
+                foreach (var error in dependencyErrors)
+                {
+                    if (!await errorHandlingBlock.SendAsync(error, postItemMessage.CancellationToken))
+                    {
+                        _logger.Warning("{ResourceUrl} (source id: {Id}): The error of the item retrieved to resolve a missing reference could not be published.",
+                            error.ResourceUrl, error.Id);
+                    }
+                }
+
+                var dependencyError = dependencyErrors[0];
+
+                string rejected = dependencyError.ResponseStatus is { } status
+                    ? $"the target rejected the POST to {details.DependencyResourceUrl} (source id: {dependencyError.Id}) with status '{status}'"
+                    : $"the POST to {details.DependencyResourceUrl} (source id: {dependencyError.Id}) failed";
+
+                _recoveryFailureReasonBySourceItemUrl.TryAdd(sourceItemUrl, rejected);
+
+                return rejected;
+            }
+
+            async Task<MissingDependencyResolution> TryGetMissingDependencyDetailsAsync(HttpResponseMessage postItemResponse, PostItemMessage msg)
+            {
+                if (!missingDependencyResolver.MayHaveMissingDependency(postItemResponse.StatusCode, msg.ResourceUrl))
+                {
+                    return MissingDependencyResolution.None;
                 }
 
                 string responseContent;
@@ -684,218 +824,22 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Processing.Target.Blocks
                 catch (Exception)
                 {
                     // Unable to read response, unable to automatically recover
-                    return (false, null);
+                    return MissingDependencyResolution.None;
                 }
 
-                var (isUnresolvedReference, referencedResourceName) = ParseUnresolvedReference(responseContent);
-
-                if (!isUnresolvedReference)
-                {
-                    return (false, null);
-                }
-
-                if (referencedResourceName == null)
-                {
-                    // ODS/API 7.2+ answers "A referenced item does not exist." when it cannot map the failed
-                    // constraint to a resource
-                    LogRecoveryWarningOnce(
-                        $"unnamed:{msg.ResourceUrl}",
-                        "{ResourceUrl}: The target reported an unresolved reference without naming the referenced resource, so the missing item cannot be retrieved from the source. (Reported once per resource.)",
-                        msg.ResourceUrl);
-
-                    return (false, null);
-                }
-
-                // The reference property is inferred from the resource name in the message. This is a bit fragile,
-                // but there is no other choice here. ODS/API 7.2+ on SQL Server names the referenced table and on
-                // PostgreSQL the referenced entity; both give "Student", "Staff", "Contact" or "Parent" for the
-                // person resources, which are the only ones the check below lets through with the default
-                // configuration.
-                string referenceName = referencedResourceName.ToCamelCase() + "Reference";
-
-                // Get the missing reference's source URL
-                string dependencyItemUrl = msg.Item.SelectToken($"{referenceName}.link.href")?.Value<string>();
-
-                if (dependencyItemUrl == null)
-                {
-                    LogRecoveryWarningOnce(
-                        $"href:{msg.ResourceUrl}:{referenceName}",
-                        "{ResourceUrl}: Unable to extract href to '{ReferenceName}' from JSON body for obtaining missing dependency. The source must include links in its responses (FeatureManagement:ResourceLinks in ODS/API). (Reported once per resource.)",
-                        msg.ResourceUrl,
-                        referenceName);
-
-                    return (false, null);
-                }
-
-                // URL is expected to end with "/{schema}/{resource}/{id}"
-                var parts = dependencyItemUrl.Split('/');
-
-                if (parts.Length < 3)
-                {
-                    _logger.Warning("{ResourceUrl}: Unable to identify missing dependency resource URL from the supplied dependency item URL '{DependencyItemUrl}'.",
-                        msg.ResourceUrl, dependencyItemUrl);
-
-                    return (false, null);
-                }
-
-                string dependencyResourceUrl = $"/{parts[^3]}/{parts[^2]}";
-
-                // Only the resources configured as a "path" in authorization failure handling (students, staffs and
-                // contacts by default) are fetched. ODS/API 7.2+ reports any missing reference this way, for example
-                // a school behind an educationOrganizationReference ("The referenced 'EducationOrganization' item
-                // does not exist."), and those are left to the normal retry.
-                if (!missingDependencyByResourcePath.Values.Contains(dependencyResourceUrl, StringComparer.OrdinalIgnoreCase))
-                {
-                    if (_logger.IsEnabled(LogEventLevel.Debug))
-                    {
-                        _logger.Debug("{ResourceUrl}: Missing '{ReferencedResourceName}' reference was not retrieved from the source because '{DependencyResourceUrl}' is not configured in 'authorizationFailureHandling'.",
-                            msg.ResourceUrl, referencedResourceName, dependencyResourceUrl);
-                    }
-
-                    return (false, null);
-                }
-
-                // The operator chose not to publish this resource
-                if (_excludeOnlyResourcePaths.Contains(dependencyResourceUrl))
-                {
-                    LogRecoveryWarningOnce(
-                        $"excluded:{dependencyResourceUrl}",
-                        "{ResourceUrl}: Missing '{ReferencedResourceName}' reference was not retrieved from the source because '{DependencyResourceUrl}' is excluded with 'excludeOnly'. (Reported once per resource.)",
-                        msg.ResourceUrl,
-                        referencedResourceName,
-                        dependencyResourceUrl);
-
-                    return (false, null);
-                }
-
-                return (true, new MissingDependencyDetails()
-                {
-                    DependentResourceUrl = msg.ResourceUrl,
-                    DependencyResourceUrl = dependencyResourceUrl,
-                    ReferenceName = referenceName,
-                    ReferencedResourceName = referencedResourceName,
-                    SourceDependencyItemUrl = dependencyItemUrl,
-                });
-            }
-        }
-
-        // ODS/API 7.2+ problem details type for a reference to an item that does not exist on the target
-        private const string UnresolvedReferenceProblemType = "urn:ed-fi:api:data-conflict:unresolved-reference";
-
-        // ODS/API 5.x to 7.0: 400 with a "message" containing "Student reference could not be resolved."
-        // ODS/API 6.x to 7.1: 409 with a "message" of "Access to the resource item could not be authorized because
-        // the 'Student' was not found." (relationship-based authorization in 6.x and 7.0, validation in 7.1)
-        // ODS/API 7.2 and later: 409 with a "detail" of "The referenced 'Student' item does not exist."
-        // (see EDFI-2957)
-        // Names are bounded so that an unexpected body with a very long word cannot run up to the timeout.
-        private static readonly Regex UnresolvedReferenceRegex = new(
-            @"\b(?<ReferencedResourceName>\w{1,128}) reference could not be resolved\."
-                + @"|because the '(?<ReferencedResourceName>\w{1,128})' was not found\."
-                + @"|The referenced '(?<ReferencedResourceName>\w{1,128})' item does not exist\.",
-            RegexOptions.CultureInvariant,
-            TimeSpan.FromSeconds(1));
-
-        private static bool IsUnresolvedReferenceStatus(HttpStatusCode statusCode)
-            => statusCode == HttpStatusCode.BadRequest || statusCode == HttpStatusCode.Conflict;
-
-        /// <summary>
-        /// Reads an unresolved-reference failure from a target response body, in any of the formats above. Both
-        /// "message" and "detail" are checked, so a body that carries both still matches.
-        /// </summary>
-        /// <returns>
-        /// Whether the body reports an unresolved reference, and the referenced resource name, which is null when
-        /// the target does not name it.
-        /// </returns>
-        private static (bool IsUnresolvedReference, string ReferencedResourceName) ParseUnresolvedReference(string responseContent)
-        {
-            if (string.IsNullOrWhiteSpace(responseContent))
-            {
-                return (false, null);
-            }
-
-            JObject body;
-
-            try
-            {
-                body = JObject.Parse(responseContent, JsonHelpers.NoLineInfoLoadSettings);
-            }
-            catch (Newtonsoft.Json.JsonException)
-            {
-                // Unable to parse response, unable to automatically recover
-                return (false, null);
-            }
-
-            foreach (string propertyName in new[] { "message", "detail" })
-            {
-                if (body[propertyName] is JValue { Type: JTokenType.String } text)
-                {
-                    Match match;
-
-                    try
-                    {
-                        match = UnresolvedReferenceRegex.Match(text.Value<string>());
-                    }
-                    catch (RegexMatchTimeoutException)
-                    {
-                        // Not a response the target is known to send; treat it as no match
-                        continue;
-                    }
-
-                    if (match.Success)
-                    {
-                        return (true, match.Groups["ReferencedResourceName"].Value);
-                    }
-                }
-            }
-
-            bool hasUnresolvedReferenceType = body["type"] is JValue { Type: JTokenType.String } type
-                && string.Equals(type.Value<string>(), UnresolvedReferenceProblemType, StringComparison.Ordinal);
-
-            return (hasUnresolvedReferenceType, null);
-        }
-
-        private void LogRecoveryWarningOnce(string key, string messageTemplate, params object[] propertyValues)
-        {
-            // Each POST attempt of each item gets here, so only the first occurrence is a Warning
-            if (_recoveryWarningIssuedByKey.TryAdd(key, 0))
-            {
-                _logger.Warning(messageTemplate, propertyValues);
-            }
-            else if (_logger.IsEnabled(LogEventLevel.Debug))
-            {
-                _logger.Debug(messageTemplate, propertyValues);
+                return missingDependencyResolver.TryResolve(msg.ResourceUrl, msg.Id, msg.Item, responseContent);
             }
         }
 
         /// <summary>
-        /// Contains details about a missing dependency.
+        /// What became of an item posted to resolve a missing reference, when its POST returned no error.
         /// </summary>
-        private sealed record MissingDependencyDetails
+        private sealed class DependencyPostOutcome
         {
-            /// <summary>
-            /// The relative resource URL of the resource being processed for which a missing dependency was identified.
-            /// </summary>
-            public string DependentResourceUrl { get; set; }
+            /// <summary>Why the item was not published (deferred or ignored), or null when it was.</summary>
+            public string NotPublishedReason { get; private set; }
 
-            /// <summary>
-            /// The property name of the reference which is the missing dependency.
-            /// </summary>
-            public string ReferenceName { get; set; }
-
-            /// <summary>
-            /// The name of the referenced resource.
-            /// </summary>
-            public string ReferencedResourceName { get; set; }
-
-            /// <summary>
-            /// The full URL to the source item that is missing. 
-            /// </summary>
-            public string SourceDependencyItemUrl { get; set; }
-
-            /// <summary>
-            /// The relative resource URL of the resource that represents the dependency.
-            /// </summary>
-            public string DependencyResourceUrl { get; set; }
+            public void NotPublished(string reason) => NotPublishedReason = reason;
         }
 
         public IEnumerable<PostItemMessage> CreateProcessDataMessages(

@@ -4,6 +4,7 @@
 // See the LICENSE and NOTICES files in the project root for more information.
 
 using EdFi.Tools.ApiPublisher.Connections.Api.ApiClientManagement;
+using EdFi.Tools.ApiPublisher.Connections.Api.Helpers;
 using EdFi.Tools.ApiPublisher.Core.Configuration;
 using EdFi.Tools.ApiPublisher.Core.Extensions;
 using Polly;
@@ -34,6 +35,10 @@ public class ApiSourceResourceItemProvider : ISourceResourceItemProvider
     public async Task<(bool success, string itemJson)> TryGetResourceItemAsync(string resourceItemUrl, CancellationToken cancellationToken = default)
     {
         var sourceEdFiApiClient = _sourceEdFiApiClientProvider.GetApiClient();
+
+        // The collection the item belongs to (e.g. "/ed-fi/students"), which names the Profile content type
+        int lastSeparator = resourceItemUrl.LastIndexOf('/');
+        string resourceUrl = lastSeparator > 0 ? resourceItemUrl[..lastSeparator] : resourceItemUrl;
 
         //----------------------------------------------------------------------------------------------
         // Reference resolution
@@ -68,7 +73,11 @@ public class ApiSourceResourceItemProvider : ISourceResourceItemProvider
                                 resourceItemUrl, getByIdAttempts);
                         }
 
-                        return sourceEdFiApiClient.HttpClient.GetAsync(
+                        // Read through the source Profile, like every other source read, so that the item
+                        // carries only what "sourceProfileName" lets through (see APIPUB-174)
+                        return RequestHelpers.SendGetRequestAsync(
+                            sourceEdFiApiClient,
+                            resourceUrl,
                             $"{sourceEdFiApiClient.DataManagementApiSegment}{resourceItemUrl}",
                             ct);
                     },
@@ -101,6 +110,19 @@ public class ApiSourceResourceItemProvider : ISourceResourceItemProvider
         {
             var message = $"{sourceEdFiApiClient.DataManagementApiSegment}{resourceItemUrl}: Rate limit exceeded. Please try again later.";
             _logger.Fatal(ex, message);
+            return (false, null);
+        }
+        catch (HttpRequestException ex)
+        {
+            // A connection failure is reported as an item the source did not return, so that the item that needs
+            // it fails with that reason instead of faulting the resource's processing
+            _logger.Warning(ex, "GET request from source API for '{ResourceItemUrl}' reference failed: {Message}", resourceItemUrl, ex.Message);
+            return (false, null);
+        }
+        catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // HttpClient's own timeout (not a cancellation of the run)
+            _logger.Warning(ex, "GET request from source API for '{ResourceItemUrl}' reference timed out.", resourceItemUrl);
             return (false, null);
         }
         //----------------------------------------------------------------------------------------------

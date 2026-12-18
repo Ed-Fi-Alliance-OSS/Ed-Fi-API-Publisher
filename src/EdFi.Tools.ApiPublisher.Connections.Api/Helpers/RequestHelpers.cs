@@ -16,8 +16,10 @@ namespace EdFi.Tools.ApiPublisher.Connections.Api.Helpers;
 public static class RequestHelpers
 {
     private static readonly char[] _pathSeparatorChars = { '/' };
-    private static readonly ConcurrentDictionary<string, string> _writableContentTypeByResourceUrl = new();
-    private static readonly ConcurrentDictionary<string, string> _readableContentTypeByResourceUrl = new();
+    // Keyed by resource URL and Profile name: the source and the target can use different Profiles for the same
+    // resource, and a content type built for one must not be reused for the other
+    private static readonly ConcurrentDictionary<(string ResourceUrl, string ProfileName), string> _writableContentTypeByResourceUrl = new();
+    private static readonly ConcurrentDictionary<(string ResourceUrl, string ProfileName), string> _readableContentTypeByResourceUrl = new();
 
     /// <summary>
     /// Sends a POST request (applying a Profile content type via the Content-Type header, if appropriate).
@@ -40,15 +42,15 @@ public static class RequestHelpers
             var request = new HttpRequestMessage(HttpMethod.Post, requestUri);
 
             string contentType = _writableContentTypeByResourceUrl.GetOrAdd(
-                resourceUrl,
-                url =>
+                (resourceUrl, edFiApiClient.ConnectionDetails.ProfileName),
+                key =>
                 {
-                    var segment = new StringSegment(url);
+                    var segment = new StringSegment(key.ResourceUrl);
                     var tokenizer = segment.Split(_pathSeparatorChars);
                     string resourceCollectionName = tokenizer.Last().Value;
                     string resourceName = CompositeTermInflector.MakeSingular(resourceCollectionName);
 
-                    return $"application/vnd.ed-fi.{resourceName}.{edFiApiClient.ConnectionDetails.ProfileName.ToLower()}.writable+json";
+                    return $"application/vnd.ed-fi.{resourceName}.{key.ProfileName.ToLower()}.writable+json";
                 });
 
             request.Content = new StringContent(requestBodyJson, Encoding.UTF8, contentType);
@@ -82,15 +84,15 @@ public static class RequestHelpers
             var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
 
             string contentType = _readableContentTypeByResourceUrl.GetOrAdd(
-                resourceUrl,
-                url =>
+                (resourceUrl, edFiApiClient.ConnectionDetails.ProfileName),
+                key =>
                 {
-                    var segment = new StringSegment(url);
+                    var segment = new StringSegment(key.ResourceUrl);
                     var tokenizer = segment.Split(_pathSeparatorChars);
                     string resourceCollectionName = tokenizer.Last().Value;
                     string resourceName = CompositeTermInflector.MakeSingular(resourceCollectionName);
 
-                    return $"application/vnd.ed-fi.{resourceName}.{edFiApiClient.ConnectionDetails.ProfileName.ToLower()}.readable+json";
+                    return $"application/vnd.ed-fi.{resourceName}.{key.ProfileName.ToLower()}.readable+json";
                 });
 
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(contentType));
