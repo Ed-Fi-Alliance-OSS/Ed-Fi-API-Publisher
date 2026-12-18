@@ -54,6 +54,9 @@ COPY ./Docker/logging.template.json /app/logging.template.json
 COPY ./Docker/plainTextNamedConnections.template.json /app/plainTextNamedConnections.template.json
 COPY ./Docker/run.sh /app/run.sh
 
+# busybox is listed only to upgrade the base image's 1.38.0-r9 to the fixed 1.38.0-r13 (APIPUB-175).
+# The pinned base image digest fixes the Alpine release, so ~1.38 resolves to r13 or later. Drop this when the
+# base image already carries the fix.
 RUN apk --no-cache add --upgrade busybox=~1.38 dos2unix=~7 bash=~5 openssl=~3.5 gettext-envsubst=~1 icu=~78 curl=~8 && \
     dos2unix /app/*.json && \
     dos2unix /app/*.sh && \
