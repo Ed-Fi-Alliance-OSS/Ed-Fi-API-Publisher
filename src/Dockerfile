@@ -25,7 +25,7 @@ COPY ./Docker/run.sh /app/run.sh
 # The pinned base image digest fixes the Alpine release, so ~1.38 resolves to r13 or later. Drop this when the
 # base image already carries the fix.
 RUN apk update && \
-    apk --no-cache add --upgrade busybox=~1.38 dos2unix=~7 bash=~5 gettext-envsubst=~1 openssl=~3.5 postgresql18-client=~18 icu=~78 curl=~8 && \
+    apk --no-cache add --upgrade busybox=~1.38 dos2unix=~7 bash=~5 gettext-envsubst=~1 openssl=~3.5 icu=~78 curl=~8 && \
     wget -nv -O /app/ApiPublisher.zip https://pkgs.dev.azure.com/ed-fi-alliance/Ed-Fi-Alliance-OSS/_apis/packaging/feeds/EdFi/nuget/packages/EdFi.ApiPublisher/versions/${VERSION}/content && \
     unzip /app/ApiPublisher.zip 'EdFi.ApiPublisher/**' -d /app/ && \
     mv /app/EdFi.ApiPublisher/* /app/ && \
